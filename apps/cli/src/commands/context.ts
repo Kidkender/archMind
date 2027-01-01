@@ -1,3 +1,6 @@
+import { explain } from "@kidkender/archmind-explainer"
+import { loadUserConfig } from "@kidkender/archmind-protocol"
+import type { IntermediateExecutionGraph } from "@kidkender/archmind-protocol"
 import { parseProject, requireProject } from "../utils/parse-project.js"
 
 export function runContext(flags: Record<string, string>, positional: string[]): void {
@@ -17,10 +20,19 @@ export function runContext(flags: Record<string, string>, positional: string[]):
     process.exit(2)
   }
 
+  // The risk level comes from the findings. INFO ones describe the graph, not a risk.
+  const ignore = loadUserConfig(projectRoot)?.ignoreFindings
+  const contextOf = (g: IntermediateExecutionGraph): Record<string, unknown> => {
+    const findings = explain(g, undefined, { ignore })
+      .filter((f) => f.severity !== "INFO")
+      .map((f) => ({ type: f.type, severity: f.severity, description: f.summary }))
+    return buildFn(g, findings) as Record<string, unknown>
+  }
+
   if (!entrypoint) {
     // No entrypoint specified — print context for all routes
     for (const g of graphs) {
-      const ctx = buildFn(g, []) as Record<string, unknown>
+      const ctx = contextOf(g)
       if (json) {
         console.log(JSON.stringify(ctx))
       } else {
@@ -42,7 +54,7 @@ export function runContext(flags: Record<string, string>, positional: string[]):
     process.exit(2)
   }
 
-  const ctx = buildFn(graph, []) as Record<string, unknown>
+  const ctx = contextOf(graph)
 
   if (json) {
     console.log(JSON.stringify(ctx, null, 2))
@@ -67,6 +79,9 @@ function printContext(ctx: Record<string, unknown>): void {
   console.log(`    Auth gates:    ${arr(sec["auth_gates"])}`)
   const authz = sec["authorization"] as Record<string, unknown>
   console.log(`    Authorization: ${authz["enforced"]}  ${arr(authz["checks"])}`)
+  for (const f of sec["findings"] as Array<Record<string, string>>) {
+    console.log(`    ! ${f["severity"]} ${f["type"]}: ${f["description"]}`)
+  }
 
   console.log("  Transaction:")
   console.log(`    Boundary:     ${txn["has_boundary"]}`)

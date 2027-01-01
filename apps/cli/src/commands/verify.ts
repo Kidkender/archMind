@@ -3,10 +3,10 @@ import {
   captureTopologyBaseline,
   verifyTopologyBaseline,
   saveTopologyBaseline,
-  loadTopologyBaseline,
   DANGER_NODE_TYPES,
 } from "@kidkender/archmind-retrieval"
 import { parseProject, requireProject } from "../utils/parse-project.js"
+import { requireBaseline, requireRoutes, updateCommand } from "../utils/baseline.js"
 
 interface ConstraintReportShape {
   ok: boolean
@@ -81,6 +81,7 @@ export async function runVerify(flags: Record<string, string>): Promise<void> {
   console.log(`Parsing: ${projectRoot}`)
   const { graphs, routeCount, fileCount } = parseProject(projectRoot)
   console.log(`Parsed ${routeCount} routes from ${fileCount} file(s)\n`)
+  requireRoutes(routeCount)
 
   const current = captureTopologyBaseline({ graphs, label, projectRoot })
 
@@ -97,12 +98,7 @@ export async function runVerify(flags: Record<string, string>): Promise<void> {
     process.exit(0)
   }
 
-  const stored = loadTopologyBaseline(BASELINE_DIR, label)
-  if (!stored) {
-    console.log(`No baseline found at benchmarks/topology-baselines/${label}.json`)
-    console.log("Run with --update to create one.")
-    process.exit(0)
-  }
+  const stored = requireBaseline(BASELINE_DIR, label, updateCommand("verify --update", projectRoot, flags))
 
   const result = verifyTopologyBaseline(current, stored)
 
