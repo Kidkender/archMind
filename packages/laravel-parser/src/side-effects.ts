@@ -8,10 +8,11 @@
  * - Foreign writes: a handler that also writes a record other than the caller's is not
  *   authorized by its write to the caller.
  * - Pure handlers: no write, no dispatch, no service call and no call fed with request
- *   data other than a read-only predicate (`checkDomainAvailable(request()->input(…))`).
+ *   data other than a known read-only one (`checkDomainAvailable(request()->input(…))`).
  *   Such a handler can only answer from the caller's own context, config or constants.
  */
 import type Parser from "tree-sitter"
+import { findMethod } from "./php-source.js"
 
 /** An expression that yields the caller: auth()->user(), auth()->guard('x')->user(), $request->user(), Auth::id()… */
 export const CALLER_EXPR_RE =
@@ -218,7 +219,7 @@ const NON_RECORD_STORE_RE = /^((Cache|Session|Cookie|Storage|File|Log|Redis)::|(
  * caller's own row authorizes that write only: invoiceninja's SMS `confirm` saves
  * `$user` but also the account shared by the whole company.
  */
-export function hasForeignWrite(node: Parser.SyntaxNode, vars: CallerVars): boolean {
+function hasForeignWrite(node: Parser.SyntaxNode, vars: CallerVars): boolean {
   if (CALL_NODES.has(node.type) && RECORD_WRITES.has(node.childForFieldName("name")?.text ?? "") && isForeign(node, vars)) {
     return true
   }
@@ -238,40 +239,97 @@ function isForeign(call: Parser.SyntaxNode, vars: CallerVars): boolean {
   return true
 }
 
-/** Parameters of `helper` that receive the caller at every `$this->name(…)` call in `body`. */
-export function callerParamsOf(
-  helper: Parser.SyntaxNode,
-  name: string,
-  body: Parser.SyntaxNode,
-  vars: CallerVars,
-): string[] {
-  const calls: Parser.SyntaxNode[][] = []
+interface SelfCall {
+  /** Method name; null when it is dynamic (`$this->$action()`). */
+  name: string | null
+  /** `parent::x()`: the target is never in this class. */
+  inherited: boolean
+  args: Parser.SyntaxNode[]
+}
+
+/** `$this->x()`, `self::x()`, `static::x()` and `parent::x()` calls of a body. */
+function selfCalls(body: Parser.SyntaxNode): SelfCall[] {
+  const calls: SelfCall[] = []
   const walk = (node: Parser.SyntaxNode): void => {
-    if (
-      node.type === "member_call_expression" &&
-      node.childForFieldName("object")?.text === "$this" &&
-      node.childForFieldName("name")?.text === name
-    ) {
-      const args = (node.childForFieldName("arguments")?.namedChildren ?? []) as Parser.SyntaxNode[]
-      calls.push(args.filter((a) => a.type === "argument"))
+    if (CALL_NODES.has(node.type)) {
+      const target = (node.childForFieldName("object") ?? node.childForFieldName("scope"))?.text ?? ""
+      if (/^(\$this|self|static|parent)$/.test(target)) {
+        const name = node.childForFieldName("name")
+        const args = (node.childForFieldName("arguments")?.namedChildren ?? []) as Parser.SyntaxNode[]
+        calls.push({
+          name:      name?.type === "name" ? name.text : null,
+          inherited: target === "parent",
+          args:      args.filter((a) => a.type === "argument"),
+        })
+      }
     }
     for (const child of node.children as Parser.SyntaxNode[]) walk(child)
   }
   walk(body)
-  if (calls.length === 0) return []
+  return calls
+}
 
-  const params = ((helper.childForFieldName("parameters")?.namedChildren ?? []) as Parser.SyntaxNode[])
-    .map((p) => p.childForFieldName("name")?.text)
-    .filter((p): p is string => p !== undefined)
-  return params.filter((_, i) =>
-    calls.every((args) => {
+/** Parameters of `helper` whose argument satisfies `test` at every one of `calls`. */
+function paramsReceiving(
+  helper: Parser.SyntaxNode,
+  calls: SelfCall[],
+  test: (value: Parser.SyntaxNode) => boolean,
+): string[] {
+  return paramNames(helper).filter((_, i) =>
+    calls.every(({ args }) => {
       const arg = args[i]
       // A named argument (`user: $x`) does not follow the parameter order.
       if (!arg || arg.childForFieldName("name")) return false
       const value = arg.firstNamedChild
-      return !!value && exprOrigin(value, vars) === "caller"
+      return !!value && test(value)
     }),
   )
+}
+
+function paramNames(method: Parser.SyntaxNode): string[] {
+  return ((method.childForFieldName("parameters")?.namedChildren ?? []) as Parser.SyntaxNode[])
+    .map((p) => p.childForFieldName("name")?.text)
+    .filter((p): p is string => p !== undefined)
+}
+
+/**
+ * Writes of a handler and of every same-class helper it reaches, at any depth:
+ * - `foreign`: some record written is not provably the caller's;
+ * - `outsideSecret`: some record written is neither the caller's nor reached from a
+ *   record found by its secret (see secretLookupColumn).
+ * Methods inherited from a trait or parent class are not in the file and not seen.
+ */
+export function analyzeWrites(root: Parser.SyntaxNode, method: Parser.SyntaxNode): { foreign: boolean; outsideSecret: boolean } {
+  const result = { foreign: false, outsideSecret: false }
+  const visited = new Set<string>()
+
+  const visit = (m: Parser.SyntaxNode, callerParams: string[], secretParams: string[]): void => {
+    const key = [m.startIndex, ...callerParams, "|", ...secretParams].join(" ")
+    const body = m.childForFieldName("body")
+    if (!body || visited.has(key)) return
+    visited.add(key)
+
+    const callerVars = collectCallerVars(body, callerParams)
+    const secret = collectSecretVars(m, secretParams)
+    if (hasForeignWrite(body, callerVars)) result.foreign = true
+    if (hasWriteOutsideSecret(body, callerVars, secret)) result.outsideSecret = true
+
+    const byName = new Map<string, SelfCall[]>()
+    for (const call of selfCalls(body)) {
+      if (call.name && !call.inherited) byName.set(call.name, [...(byName.get(call.name) ?? []), call])
+    }
+    for (const [name, calls] of byName) {
+      const helper = findMethod(root, name)
+      if (!helper) continue
+      visit(
+        helper,
+        paramsReceiving(helper, calls, (v) => exprOrigin(v, callerVars) === "caller"),
+        paramsReceiving(helper, calls, (v) => fromSecret(v, secret)),
+      )
+    }
+  }
+  visit(method, [], [])
+  return result
 }
 
 // ---- Pure handler -------------------------------------------------------
@@ -290,12 +348,46 @@ const WRITE_METHODS = new Set([
   "execute", "handle", "run", "process", "perform", "charge", "refund", "pay", "post",
 ])
 
-// Global functions that change state.
+// Global functions that change state, whatever they are given.
 const WRITE_FUNCTIONS = new Set([
   "dispatch", "dispatch_sync", "event", "broadcast", "cache", "session", "info", "logger",
   "file_put_contents", "fwrite", "fputs", "unlink", "rename", "copy", "mkdir", "rmdir", "touch",
   "mail", "exec", "shell_exec", "system", "passthru", "proc_open", "popen", "curl_exec",
-  "dispatch_now", "retry",
+  "dispatch_now", "retry", "call_user_func", "call_user_func_array",
+])
+
+// The only global functions that may be fed with request data. Anything else —
+// a project helper such as cancel_order($request->id) — may act on it.
+const READ_FUNCTIONS = new Set([
+  "trim", "ltrim", "rtrim", "strtolower", "strtoupper", "ucfirst", "lcfirst", "ucwords", "strlen", "substr",
+  "strpos", "stripos", "strrpos", "strcmp", "strcasecmp", "str_replace", "str_contains", "str_starts_with",
+  "str_ends_with", "str_pad", "str_split", "sprintf", "number_format", "nl2br", "htmlspecialchars", "strip_tags",
+  "explode", "implode", "join", "preg_match", "preg_match_all", "preg_replace", "preg_split", "preg_quote",
+  "mb_strtolower", "mb_strtoupper", "mb_strlen", "mb_substr", "ctype_digit", "ctype_alpha", "ctype_alnum",
+  "count", "in_array", "range", "min", "max", "abs", "round", "floor", "ceil", "array_merge", "array_keys",
+  "array_values", "array_unique", "array_diff", "array_intersect", "array_intersect_key", "array_key_exists",
+  "array_key_first", "array_slice", "array_search", "array_flip", "array_combine", "array_column", "array_fill_keys",
+  "array_reverse", "array_sum", "intval", "floatval", "strval", "boolval", "is_array", "is_string", "is_numeric",
+  "is_int", "is_bool", "is_null", "is_float", "json_encode", "json_decode", "base64_encode", "base64_decode",
+  "urlencode", "rawurlencode", "urldecode", "http_build_query", "parse_url", "filter_var", "md5", "sha1", "hash",
+  "hash_equals", "date", "strtotime", "checkdate",
+  "response", "redirect", "back", "view", "abort", "abort_if", "abort_unless", "config", "route", "url",
+  "ctrans", "trans", "trans_choice", "__", "collect", "optional", "data_get", "filled", "blank", "validator", "e",
+])
+
+// Reading request data off the request object.
+const REQUEST_READS = new Set([
+  "input", "all", "only", "except", "get", "post", "query", "has", "hasAny", "filled", "anyFilled", "isNotFilled",
+  "missing", "boolean", "integer", "float", "string", "str", "date", "enum", "array", "collect", "json", "keys",
+  "validate", "validated", "safe", "user", "route", "routeIs", "header", "hasHeader", "bearerToken", "cookie",
+  "file", "hasFile", "ip", "userAgent", "method", "isMethod", "path", "is", "url", "fullUrl", "segment",
+  "ajax", "wantsJson", "expectsJson", "getContent", "getHost", "getSchemeAndHttpHost", "server", "toArray",
+])
+
+// Steps on a value built from request data that only read or shape it.
+const VALUE_READS = new Set([
+  "get", "first", "last", "count", "isEmpty", "isNotEmpty", "pluck", "map", "filter", "unique", "values", "keys",
+  "all", "only", "except", "toArray", "toJson", "implode", "fails", "passes", "errors", "setStatusCode", "format",
 ])
 
 // A call fed with request data may only be one of these: predicates that answer a
@@ -309,7 +401,11 @@ const REQUEST_RE = /\$request\b|request\(\)|Request::|Input::|\$this->(input|val
 
 const escapeVar = (v: string): string => v.replace(/\$/g, "\\$")
 
-function requestDerived(text: string, requestVars: Set<string>): boolean {
+const CALLER_EXPR_GLOBAL_RE = new RegExp(CALLER_EXPR_RE.source, "g")
+
+/** The text mentions request data. `$request->user()` is the caller, not request data. */
+function requestDerived(source: string, requestVars: Set<string>): boolean {
+  const text = source.replace(CALLER_EXPR_GLOBAL_RE, "")
   if (REQUEST_RE.test(text)) return true
   for (const v of requestVars) {
     if (new RegExp(`${escapeVar(v)}(?![\\w])`).test(text)) return true
@@ -318,13 +414,8 @@ function requestDerived(text: string, requestVars: Set<string>): boolean {
 }
 
 /** Local variables holding request data or a route parameter (any method parameter). */
-function collectRequestVars(method: Parser.SyntaxNode): Set<string> {
-  const vars = new Set<string>()
-  const params = method.childForFieldName("parameters")
-  for (const p of (params?.namedChildren ?? []) as Parser.SyntaxNode[]) {
-    const name = p.childForFieldName("name")?.text
-    if (name) vars.add(name)
-  }
+export function collectRequestVars(method: Parser.SyntaxNode): Set<string> {
+  const vars = new Set<string>(paramNames(method))
   const body = method.childForFieldName("body")
   // Propagate through assignments until no new variable appears.
   let grew = true
@@ -349,38 +440,66 @@ function collectRequestVars(method: Parser.SyntaxNode): Set<string> {
 const callArgs = (node: Parser.SyntaxNode): string => node.childForFieldName("arguments")?.text ?? ""
 
 /**
- * True when the method (and the same-class helpers it calls) has no side effect and
- * makes no call with request data other than a read-only predicate.
+ * True when the method and every same-class helper it reaches have no side effect and
+ * hand request data only to known read-only calls. Anything unknown is not pure: a
+ * wrong "pure" hides a finding. `isResponseHelper` accepts inherited methods by name.
  */
-export function isPureHandler(method: Parser.SyntaxNode, helpers: Parser.SyntaxNode[]): boolean {
-  for (const m of [method, ...helpers]) {
+export function isPureHandler(
+  root: Parser.SyntaxNode,
+  method: Parser.SyntaxNode,
+  isResponseHelper: (name: string) => boolean,
+): boolean {
+  const seen = new Set<number>()
+  const pending = [method]
+  for (let m = pending.pop(); m; m = pending.pop()) {
     const body = m.childForFieldName("body")
-    if (!body) continue
+    if (!body || seen.has(m.startIndex)) continue
+    seen.add(m.startIndex)
     // A helper's parameters count as request data: the caller may pass it on.
     if (!bodyIsPure(body, collectRequestVars(m))) return false
+    for (const { name, inherited } of selfCalls(body)) {
+      if (name === null) return false
+      const helper = inherited ? null : findMethod(root, name)
+      if (helper) pending.push(helper)
+      else if (!isResponseHelper(name)) return false
+    }
   }
   return true
+}
+
+function callIsPure(node: Parser.SyntaxNode, requestVars: Set<string>): boolean {
+  const nameNode = node.childForFieldName("name")
+  if (nameNode?.type !== "name") return false // $model->$action()
+  const name = nameNode.text
+  const target = (node.childForFieldName("object") ?? node.childForFieldName("scope"))?.text ?? ""
+  if (/^(\$request|request\(\))$/.test(target)) return REQUEST_READS.has(name)
+  if (WRITE_METHODS.has(name)) return false
+  if (READ_PREDICATE_RE.test(name)) return true
+  // $order = $request->order(); $order->cancel(): the receiver carries the request data
+  if (requestDerived(target, requestVars) && !VALUE_READS.has(name)) return false
+  // $this->orders->purge(): a service held in a property
+  if (/^\$this\??->\w+$/.test(target) && !VALUE_READS.has(name)) return false
+  return !requestDerived(callArgs(node), requestVars)
+}
+
+function functionIsPure(node: Parser.SyntaxNode, requestVars: Set<string>): boolean {
+  const callee = node.childForFieldName("function")
+  if (callee?.type !== "name" && callee?.type !== "qualified_name") return false // $fn($x)
+  const fn = callee.text.replace(/^\\/, "").toLowerCase()
+  if (WRITE_FUNCTIONS.has(fn)) return false
+  return READ_FUNCTIONS.has(fn) || !requestDerived(callArgs(node), requestVars)
 }
 
 function bodyIsPure(node: Parser.SyntaxNode, requestVars: Set<string>): boolean {
   switch (node.type) {
     case "member_call_expression":
     case "nullsafe_member_call_expression":
-    case "scoped_call_expression": {
-      const name = node.childForFieldName("name")?.text ?? ""
-      const target = node.childForFieldName("object") ?? node.childForFieldName("scope")
-      const onRequest = !!target && /^(\$request|request\(\))$/.test(target.text)
-      if (!onRequest) {
-        if (WRITE_METHODS.has(name)) return false
-        if (requestDerived(callArgs(node), requestVars) && !READ_PREDICATE_RE.test(name)) return false
-      }
+    case "scoped_call_expression":
+      if (!callIsPure(node, requestVars)) return false
       break
-    }
-    case "function_call_expression": {
-      const fn = node.childForFieldName("function")?.text ?? ""
-      if (WRITE_FUNCTIONS.has(fn)) return false
+    case "function_call_expression":
+      if (!functionIsPure(node, requestVars)) return false
       break
-    }
     case "object_creation_expression":
       // new Service($request->x) — the constructor (or what follows) may act on the input
       if (requestDerived(node.text, requestVars)) return false
@@ -405,15 +524,99 @@ const SECRET_COLUMN_RE = /^(hash|token|secret|[\w]+_(hash|token|secret))$/i
 /**
  * `PaymentHash::where('hash', $request->input('payment_hash'))`, `->whereToken($request->token)`:
  * the caller must already hold the secret, which is the authorization. Returns the column.
+ * The value must come from the request and be compared for equality (`!=` or `like` prove nothing).
  */
-export function secretLookupColumn(node: Parser.SyntaxNode): string | null {
+export function secretLookupColumn(node: Parser.SyntaxNode, requestVars: Set<string>): string | null {
   if (node.type !== "member_call_expression" && node.type !== "scoped_call_expression") return null
   const name = node.childForFieldName("name")?.text ?? ""
-  const args = callArgs(node)
+  const args = ((node.childForFieldName("arguments")?.namedChildren ?? []) as Parser.SyntaxNode[])
+    .filter((a) => a.type === "argument")
+    .map((a) => a.text)
   let col = ""
-  if (name === "where" || name === "firstWhere") col = args.match(/^\(\s*['"]([\w.]+)['"]\s*,/)?.[1]?.split(".").pop() ?? ""
-  else if (/^where[A-Z]\w*$/.test(name)) col = name.slice(5).replace(/([a-z])([A-Z])/g, "$1_$2").toLowerCase()
-  if (!col || !SECRET_COLUMN_RE.test(col)) return null
-  // The value must come from the request, not a constant.
-  return REQUEST_RE.test(args) || /\$\w+/.test(args.replace(/^\(\s*['"][\w.]+['"]\s*,/, "")) ? col : null
+  let value: string | undefined
+  if (name === "where" || name === "firstWhere") {
+    col = args[0]?.match(/^['"]([\w.]+)['"]$/)?.[1]?.split(".").pop() ?? ""
+    if (args.length === 2) value = args[1]
+    else if (args.length === 3 && /^['"]=['"]$/.test(args[1])) value = args[2]
+  } else if (/^where[A-Z]\w*$/.test(name) && args.length === 1) {
+    col = name.slice(5).replace(/([a-z])([A-Z])/g, "$1_$2").toLowerCase()
+    value = args[0]
+  }
+  if (!SECRET_COLUMN_RE.test(col) || value === undefined) return null
+  return requestDerived(value, requestVars) ? col : null
+}
+
+/** Variables holding a record found by its secret, or something reached from it. */
+interface SecretVars { names: Set<string>; requestVars: Set<string> }
+
+/** The expression contains the secret lookup or a variable derived from its record. */
+function fromSecret(node: Parser.SyntaxNode, secret: SecretVars): boolean {
+  if ((node.text.match(/\$\w+/g) ?? []).some((v) => secret.names.has(v))) return true
+  const hasLookup = (n: Parser.SyntaxNode): boolean =>
+    secretLookupColumn(n, secret.requestVars) !== null || (n.children as Parser.SyntaxNode[]).some(hasLookup)
+  return hasLookup(node)
+}
+
+function collectSecretVars(method: Parser.SyntaxNode, secretParams: string[]): SecretVars {
+  const requestVars = collectRequestVars(method)
+  const defs: { name: string; source: Parser.SyntaxNode | null }[] = []
+  const define = (node: Parser.SyntaxNode, source: Parser.SyntaxNode | null): void => {
+    if (node.type === "variable_name") defs.push({ name: node.text, source })
+    for (const child of node.children as Parser.SyntaxNode[]) define(child, source)
+  }
+  // `receiver`: object of the call a closure is passed to — `$invoices->each(function ($invoice) …)`
+  const walk = (node: Parser.SyntaxNode, receiver: Parser.SyntaxNode | null): void => {
+    if (node.type === "assignment_expression" || node.type === "reference_assignment_expression") {
+      const left  = node.childForFieldName("left")
+      const right = node.childForFieldName("right")
+      if (left && right && /^(variable_name|list_literal)$/.test(left.type) && !/^(null|false)$/i.test(right.text)) {
+        define(left, right)
+      }
+    } else if (node.type === "foreach_statement") {
+      const source = node.namedChildren[0] as Parser.SyntaxNode | undefined
+      let bound = false
+      for (const child of node.children as Parser.SyntaxNode[]) {
+        if (child.type === ")") break
+        if (bound) define(child, source ?? null)
+        if (child.type === "as") bound = true
+      }
+    } else if (node.type === "simple_parameter") {
+      const name = node.childForFieldName("name")
+      if (name) define(name, receiver)
+    }
+    if (CALL_NODES.has(node.type)) receiver = node.childForFieldName("object")
+    for (const child of node.children as Parser.SyntaxNode[]) walk(child, receiver)
+  }
+  const body = method.childForFieldName("body")
+  if (body) walk(body, null)
+
+  // Start from every assigned variable and drop those with a source outside the secret's
+  // record, until stable. `$payment = $payment->service()` keeps what $payment already was.
+  const names = new Set([...defs.map((d) => d.name), ...secretParams])
+  for (const p of paramNames(method)) if (!secretParams.includes(p)) names.delete(p)
+  const secret = { names, requestVars }
+  for (let changed = true; changed; ) {
+    changed = false
+    for (const d of defs) {
+      if (names.has(d.name) && !(d.source && fromSecret(d.source, secret))) {
+        names.delete(d.name)
+        changed = true
+      }
+    }
+  }
+  return secret
+}
+
+/** A write to a record that is neither the caller's nor reached from the secret's record. */
+function hasWriteOutsideSecret(node: Parser.SyntaxNode, callerVars: CallerVars, secret: SecretVars): boolean {
+  const name = CALL_NODES.has(node.type) ? node.childForFieldName("name")?.text ?? "" : ""
+  if ((RECORD_WRITES.has(name) || WRITE_METHODS.has(name)) && isForeign(node, callerVars)) {
+    const target = node.childForFieldName("object")
+    const args   = node.childForFieldName("arguments")
+    // PaymentFactory::create($payment_hash->…), Job::dispatch($payment): a new record or job
+    // built from it. `Invoice::whereIn('id', $ids)->update([…])` writes other records.
+    const buildsNew = !target && (!RECORD_WRITES.has(name) || /^(create|insert)/.test(name))
+    if (!(target && fromSecret(target, secret)) && !(buildsNew && args && fromSecret(args, secret))) return true
+  }
+  return (node.children as Parser.SyntaxNode[]).some((child) => hasWriteOutsideSecret(child, callerVars, secret))
 }

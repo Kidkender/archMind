@@ -6,7 +6,7 @@ import { extractReturnedResources } from "./resource-parser.js"
 import { classifyDispatch } from "./transaction-parser.js"
 import { isGuardClauseMethodNode } from "./guard-clause-parser.js"
 import {
-  collectCallerVars, callerKeyColumn, callerWrite, callerParamsOf, hasForeignWrite,
+  analyzeWrites, callerKeyColumn, callerWrite, collectCallerVars, collectRequestVars,
   isPureHandler, secretLookupColumn,
 } from "./side-effects.js"
 import type { CallerVars } from "./side-effects.js"
@@ -203,8 +203,6 @@ export function parseControllerMethod(
   // injected property, so it was invisible in the graph entirely).
   const privateNames = extractPrivateMethodCallNames(methodNode)
   const selfGuardCalls: SelfGuardCall[] = []
-  const callerVars = collectCallerVars(methodBody)
-  let foreignWrite = methodBody ? hasForeignWrite(methodBody, callerVars) : false
   for (const name of privateNames) {
     const privateMethod = findMethod(root, name)
     if (!privateMethod) continue
@@ -219,12 +217,6 @@ export function parseControllerMethod(
     serviceCalls.push(...extractServiceCalls(privateMethod, allInjections, useMap, requestParamVars))
     standaloneDispatches.push(...extractStandaloneDispatches(privateMethod, useMap))
     standaloneNotifications.push(...extractNotificationDispatches(privateMethod, useMap))
-
-    const helperBody = privateMethod.childForFieldName("body")
-    if (methodBody && helperBody && !foreignWrite) {
-      const callerParams = callerParamsOf(privateMethod, name, methodBody, callerVars)
-      foreignWrite = hasForeignWrite(helperBody, collectCallerVars(helperBody, callerParams))
-    }
   }
 
   // Deduplicate service calls by propertyName+method (same call site from two
@@ -253,8 +245,7 @@ export function parseControllerMethod(
   return {
     useMap,
     formRequests,
-    // Writing the caller's own record says nothing about the other records written.
-    authorizeCalls: foreignWrite ? authorizeCalls.filter((a) => a.helper !== CALLER_WRITE_HELPER) : authorizeCalls,
+    authorizeCalls: dropPartialAuthorization(authorizeCalls, root, methodNode),
     serviceCalls: finalServiceCalls,
     constructorMiddleware,
     modelParams,
@@ -263,7 +254,10 @@ export function parseControllerMethod(
     standaloneNotifications,
     conditionalBranches,
     selfGuardCalls,
-    pure: handlerIsPure(root, methodNode, privateNames, finalServiceCalls.length + standaloneDispatches.length + standaloneNotifications.length + conditionalBranches.length),
+    pure: finalServiceCalls.length + standaloneDispatches.length + standaloneNotifications.length + conditionalBranches.length === 0
+      // a route-bound record is someone's data: returning it still needs a check
+      && !modelParams.some((p) => p.usedInBody)
+      && isPureHandler(root, methodNode, (name) => INHERITED_RESPONSE_RE.test(name)),
     methodLine: methodNode.startPosition.row + 1,  // 1-indexed
   }
 }
@@ -272,20 +266,21 @@ export function parseControllerMethod(
 // known to only build a response: invoiceninja's itemResponse()/listResponse().
 const INHERITED_RESPONSE_RE = /(Response|Json)$|^(respond|render|view|json)/i
 
-function handlerIsPure(
+/**
+ * Writing the caller's own record, or the record found by a secret, says nothing about
+ * the other records the handler writes: those facts only hold when there are none.
+ */
+function dropPartialAuthorization(
+  calls: AuthorizeCall[],
   root: Parser.SyntaxNode,
   methodNode: Parser.SyntaxNode,
-  selfCallNames: string[],
-  effectCount: number,
-): boolean {
-  if (effectCount > 0) return false
-  const helpers: Parser.SyntaxNode[] = []
-  for (const name of selfCallNames) {
-    const helper = findMethod(root, name)
-    if (helper) helpers.push(helper)
-    else if (!INHERITED_RESPONSE_RE.test(name)) return false // unknown inherited method
-  }
-  return isPureHandler(methodNode, helpers)
+): AuthorizeCall[] {
+  if (!calls.some((c) => c.helper === CALLER_WRITE_HELPER || c.helper === SECRET_LOOKUP_HELPER)) return calls
+  const writes = analyzeWrites(root, methodNode)
+  return calls.filter((c) =>
+    !(c.helper === CALLER_WRITE_HELPER && writes.foreign) &&
+    !(c.helper === SECRET_LOOKUP_HELPER && writes.outsideSecret),
+  )
 }
 
 // ---- FormRequest authorize() body extraction --------------------------
@@ -483,7 +478,7 @@ function extractAuthorizeCalls(methodNode: Parser.SyntaxNode, modelParams: Model
   const results: AuthorizeCall[] = []
   const body = methodNode.childForFieldName("body")
   if (!body) return results
-  gatherAuthorizeCalls(body, results, modelParams, collectCallerVars(body))
+  gatherAuthorizeCalls(body, results, modelParams, collectCallerVars(body), collectRequestVars(methodNode))
   return results
 }
 
@@ -507,6 +502,8 @@ const MEMBER_CHECK_METHODS = new Set([
 const SELF_WRITE_METHODS = new Set(["delete", "update", "save", "create", "updateOrCreate", "forceDelete", "attach", "detach", "sync", "toggle"])
 // Label of the authorization fact for a write that only touches the caller's own record.
 const CALLER_WRITE_HELPER = "scoped to caller"
+// … and for a lookup keyed by a secret the caller must already hold.
+const SECRET_LOOKUP_HELPER = "lookup by secret"
 
 // Global helper functions that check permissions (BookStack's userCan()).
 const FUNCTION_HELPER_RE = /^(userCan\w*|user_can|authorize\w*|check\w*Permission\w*)$/
@@ -516,6 +513,7 @@ function gatherAuthorizeCalls(
   results: AuthorizeCall[],
   modelParams: ModelParam[],
   callerVars: CallerVars,
+  requestVars: Set<string>,
 ): void {
   if (node.type === "member_call_expression") {
     const obj  = node.childForFieldName("object")
@@ -585,18 +583,18 @@ function gatherAuthorizeCalls(
   // A lookup keyed by an unguessable secret from the request
   // (`PaymentHash::where('hash', $request->input('payment_hash'))`): holding the
   // secret is the authorization, as with a signed URL.
-  const secretCol = secretLookupColumn(node)
+  const secretCol = secretLookupColumn(node, requestVars)
   if (secretCol) {
     results.push({
       ability:   secretCol,
       mechanism: node.text.slice(0, 160),
       kind:      "helper",
-      helper:    "lookup by secret",
+      helper:    SECRET_LOOKUP_HELPER,
     })
   }
 
   for (const child of node.children as Parser.SyntaxNode[]) {
-    gatherAuthorizeCalls(child, results, modelParams, callerVars)
+    gatherAuthorizeCalls(child, results, modelParams, callerVars, requestVars)
   }
 }
 

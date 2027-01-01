@@ -144,6 +144,61 @@ class PureController extends BaseController {
       && OrderService::exists($request->input('id'));
     return response()->json(['ok' => $ok], 200)->withHeaders(['X-Id' => $request->input('id')]);
   }
+  // Unknown global functions fed with request data, qualified and dynamic callees
+  public function globalfn(Request $request) {
+    cancel_order($request->input('id'));
+    return response()->json([], 200);
+  }
+  public function qualified() {
+    \\event('order.cancelled');
+    return response()->json([], 200);
+  }
+  public function dynamicfn(Request $request) {
+    $action = $request->input('action');
+    $action();
+    return response()->json([], 200);
+  }
+  public function dynamicmethod(Request $request) {
+    $action = 'cancel';
+    Order::first()->$action();
+    return response()->json([], 200);
+  }
+  // The receiver carries the request data
+  public function receiver(Request $request) {
+    $order = $request->order();
+    $order->cancel();
+    return response()->json([], 200);
+  }
+  public function persist(StoreOrderRequest $request) {
+    $request->persist();
+    return response()->json([], 200);
+  }
+  // Writes two helpers away, and through self::
+  public function nested() {
+    $this->stepOne();
+    return response()->json([], 200);
+  }
+  private function stepOne() { $this->stepTwo(); }
+  private function stepTwo() { Order::query()->delete(); }
+  public function selfcall() {
+    self::stepTwo();
+    return response()->json([], 200);
+  }
+  public function parentcall() {
+    parent::wipe();
+    return response()->json([], 200);
+  }
+  // Returns a route-bound record: not the caller's own data
+  public function bound(Task $task) {
+    return response()->json($task, 200);
+  }
+  // Still pure: known functions, a pure helper chain, recursion
+  public function shaped(Request $request) {
+    $name = \\trim(strtolower($request->input('name')));
+    return $name === '' ? $this->shapeOne() : response()->json(['name' => $name], 200);
+  }
+  private function shapeOne() { return $this->shapeTwo(); }
+  private function shapeTwo() { return rand() ? $this->shapeOne() : response()->json([], 200); }
   public function inherited() {
     $this->purgeEverything();
     return response()->json([], 200);
@@ -193,6 +248,14 @@ class AccountController extends BaseController {
     $company->settings = ['email_sending_method' => 'gmail'];
     $company->save();
   }
+  // The shared write is two helpers away
+  public function deep(Request $request) {
+    $user = auth()->user();
+    $user->update(['oauth_provider_id' => 'google']);
+    $this->deepOne($user);
+    return response()->json([], 200);
+  }
+  private function deepOne(User $user) { $this->activateCompany($user); }
   // The helper only writes the caller it was given
   public function verifyself(Request $request) {
     $user = auth()->user();
@@ -277,6 +340,52 @@ class PaymentController extends Controller {
     $payment_hash->payment->service()->applyCredits($payment_hash)->save();
     return redirect()->back();
   }
+  // The full handler: everything written is reached from the payment hash
+  public function creditfull(Request $request) {
+    $payment_hash = PaymentHash::where('hash', '=', $request->input('payment_hash'))->first();
+    if ($payment_hash->payment()->exists()) {
+      $payment = $payment_hash->payment;
+    } else {
+      $payment = PaymentFactory::create($payment_hash->fee_invoice->company_id);
+      $payment->saveQuietly();
+    }
+    $payment = $payment->service()->applyCredits($payment_hash)->save();
+    $invoices = Invoice::query()->whereIn('id', $payment_hash->invoice_ids);
+    $invoices->each(function ($invoice) {
+      $invoice->is_proforma = false;
+      $invoice->saveQuietly();
+    });
+    $this->closeHash($payment_hash);
+    return redirect()->back();
+  }
+  private function closeHash(PaymentHash $done) { $done->delete(); }
+  // Look-alikes: the secret does not cover what is written, or is not checked
+  public function unrelated(Request $request) {
+    $payment_hash = PaymentHash::where('hash', $request->input('payment_hash'))->first();
+    $invoice = Invoice::find($request->input('invoice_id'));
+    $invoice->delete();
+    return redirect()->back();
+  }
+  public function unrelatedhelper(Request $request) {
+    $payment_hash = PaymentHash::where('hash', $request->input('payment_hash'))->first();
+    $this->removeInvoice($request->input('invoice_id'));
+    return redirect()->back();
+  }
+  private function removeInvoice($id) { Invoice::destroy($id); }
+  public function bulk(Request $request) {
+    $payment_hash = PaymentHash::where('hash', $request->input('payment_hash'))->first();
+    Invoice::whereIn('id', $request->input('ids'))->update(['hash_id' => $payment_hash->id]);
+    return redirect()->back();
+  }
+  public function notequal(Request $request) {
+    PaymentHash::where('hash', '!=', $request->input('payment_hash'))->delete();
+    return redirect()->back();
+  }
+  public function constant() {
+    $type = config('payments.type_hash');
+    PaymentHash::where('hash', $type)->delete();
+    return redirect()->back();
+  }
   // Look-alike: an ordinary id, not a secret
   public function refund(Request $request) {
     $payment = Payment::where('id', $request->input('payment_id'))->first();
@@ -317,7 +426,7 @@ class QuoteController extends Controller {
 afterAll(() => rmSync(root, { recursive: true, force: true }))
 
 describe("gap 1: handlers with no side effect are annotated no_side_effect", () => {
-  it.each(["subdomain", "filters", "current", "steps", "predicates"])("%s is pure", (action) => {
+  it.each(["subdomain", "filters", "current", "steps", "predicates", "shaped"])("%s is pure", (action) => {
     expect(isPure(augment("PureController", action))).toBe(true)
   })
 
@@ -335,6 +444,16 @@ describe("gap 1: handlers with no side effect are annotated no_side_effect", () 
     ["withdraw", "withdraw is not with…"],
     ["promote", "makeAdmin is not make()"],
     ["checksave", "validateAndSave writes"],
+    ["globalfn", "cancel_order() is unknown"],
+    ["qualified", "\\event() dispatches"],
+    ["dynamicfn", "the function is chosen by the request"],
+    ["dynamicmethod", "the method is dynamic"],
+    ["receiver", "the receiver comes from the request"],
+    ["persist", "a custom FormRequest method"],
+    ["nested", "the second helper writes"],
+    ["selfcall", "self:: helper writes"],
+    ["parentcall", "parent:: is not in the file"],
+    ["bound", "returns a route-bound record"],
   ])("%s is not pure (%s)", (action) => {
     expect(isPure(augment("PureController", action))).toBe(false)
   })
@@ -354,6 +473,7 @@ describe("gap 2: writes through a caller variable are scoped to the caller", () 
   it.each([
     ["confirm", "also saves the shared account"],
     ["activate", "a helper saves the shared company"],
+    ["deep", "a helper's helper saves the shared company"],
     ["reassigned", "$user is overwritten with another user"],
     ["branch", "$user may be another user"],
     ["elsebranch", "$user may be another user from the if branch"],
@@ -377,6 +497,20 @@ describe("gap 2: writes through a caller variable are scoped to the caller", () 
 describe("gap 3: a lookup keyed by a secret from the request is an authz fact", () => {
   it("PaymentHash::where('hash', $request->input('payment_hash'))", () => {
     expect(helpers(augment("PaymentController", "credit"))).toContain("lookup by secret(hash)")
+  })
+
+  it("holds when every write is reached from the record found by the secret", () => {
+    expect(helpers(augment("PaymentController", "creditfull"))).toContain("lookup by secret(hash)")
+  })
+
+  it.each([
+    ["unrelated", "deletes an invoice chosen by id"],
+    ["unrelatedhelper", "a helper deletes an invoice chosen by id"],
+    ["bulk", "updates invoices chosen by id"],
+    ["notequal", "!= does not prove the secret is held"],
+    ["constant", "the value does not come from the request"],
+  ])("%s: no authz fact (%s)", (action) => {
+    expect(helpers(augment("PaymentController", action))).toEqual([])
   })
 
   it("Payment::where('id', $request->input('payment_id')) is not", () => {
