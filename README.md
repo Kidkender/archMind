@@ -131,6 +131,8 @@ git add .archmind/baselines/
 git commit -m "chore: add topology baseline"
 ```
 
+Without a committed baseline `archmind verify` exits 2: nothing was checked, so the build does not pass.
+
 ---
 
 ## MCP Server (Claude Code / AI assistants)
@@ -178,7 +180,7 @@ archmind findings --project . --json   # machine-readable, all severities
 
 # Save baseline, then verify on every PR
 archmind verify --project . --update   # save
-archmind verify --project .            # check (exit 1 if regression)
+archmind verify --project .            # check (exit 1 if regression, 2 if there is no baseline)
 
 # What routes are affected if I change this service?
 archmind deps --project . OrderService

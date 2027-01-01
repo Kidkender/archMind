@@ -1,5 +1,16 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed — results that looked clean but were not
+- `mcp-server`: `archmind_get_context` always answered "@kidkender/archmind-context not installed" when installed from npm: the package was not declared as a dependency.
+- `mcp-server`, CLI: the context of a route (`archmind_get_context`, `archmind context`) now includes its findings, and `risk_level` follows them. It was computed without findings, so an authenticated route with `missing_authorization` read as `NONE`. INFO findings are left out; `ignoreFindings` applies.
+- CLI: `archmind baseline verify` names the unscoped query or write that appeared.
+
+### Changed
+- **CLI exit codes (check your CI):** `archmind verify` and `archmind baseline verify` exit 2 when there is no baseline, when it has no routes, or when no route was parsed. They used to print a notice and exit 0, so a baseline that was never committed or a mistyped `--label` passed every build. Run `archmind verify --project . --update` and commit `.archmind/baselines/`.
+- CLI: `--update` refuses to save a baseline with no routes.
+
 ## [0.11.0] - 2026-11-24
 
 ### Fixed — false positives on real Laravel apps

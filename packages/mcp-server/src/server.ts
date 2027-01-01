@@ -3,6 +3,7 @@ import { z } from "zod"
 import { getGraphs, invalidate, detectFramework } from "./cache.js"
 import { summarizeEntrypoints } from "./entrypoints.js"
 import { getLens } from "./lens-cache.js"
+import { routeContext } from "./route-context.js"
 import { describeSymbol, renderSymbolContext } from "./symbol-context.js"
 import {
   computeCoChange,
@@ -377,20 +378,10 @@ export function createServer(): McpServer {
     async ({ project_root, entrypoint }) => {
       const graphs = getGraphs(project_root)
 
-      let buildFn: (g: unknown, f: unknown[]) => unknown
-      try {
-        // eslint-disable-next-line @typescript-eslint/no-require-imports
-        const mod = require("@kidkender/archmind-context")
-        buildFn = mod.buildSemanticContext
-      } catch {
-        return {
-          content: [{ type: "text", text: JSON.stringify({ error: "@kidkender/archmind-context not installed" }) }],
-          isError: true,
-        }
-      }
+      const ignore = loadUserConfig(project_root)?.ignoreFindings
 
       if (!entrypoint) {
-        const all = graphs.map((g) => buildFn(g, []))
+        const all = graphs.map((g) => routeContext(g, ignore))
         return { content: [{ type: "text", text: JSON.stringify(all, null, 2) }] }
       }
 
@@ -402,7 +393,7 @@ export function createServer(): McpServer {
         }
       }
 
-      const ctx = buildFn(graph, [])
+      const ctx = routeContext(graph, ignore)
       return { content: [{ type: "text", text: JSON.stringify(ctx, null, 2) }] }
     }
   )

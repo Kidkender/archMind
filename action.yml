@@ -32,7 +32,7 @@ inputs:
 
 outputs:
   exit-code:
-    description: Exit code of the ArchMind command (0 clean, 1 regression/findings, 2 nothing analyzed).
+    description: Exit code of the ArchMind command (0 clean, 1 regression/findings, 2 nothing analyzed or no baseline).
     value: ${{ steps.run.outputs.exit_code }}
   report:
     description: Command output (Markdown for "diff").

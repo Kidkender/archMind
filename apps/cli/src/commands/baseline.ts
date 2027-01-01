@@ -3,9 +3,10 @@ import {
   captureTopologyBaseline,
   verifyTopologyBaseline,
   saveTopologyBaseline,
-  loadTopologyBaseline,
+  DANGER_NODE_TYPES,
 } from "@kidkender/archmind-retrieval"
 import { parseProject, requireProject } from "../utils/parse-project.js"
+import { requireBaseline, requireRoutes, updateCommand } from "../utils/baseline.js"
 
 export function runBaseline(subcommand: string | undefined, flags: Record<string, string>): void {
   if (subcommand !== "update" && subcommand !== "verify") {
@@ -19,6 +20,7 @@ export function runBaseline(subcommand: string | undefined, flags: Record<string
 
   const { graphs, routeCount, fileCount } = parseProject(projectRoot)
   console.log(`Parsed ${routeCount} routes from ${fileCount} file(s)`)
+  requireRoutes(routeCount)
 
   const current = captureTopologyBaseline({ graphs, label, projectRoot })
 
@@ -28,11 +30,7 @@ export function runBaseline(subcommand: string | undefined, flags: Record<string
     process.exit(0)
   }
 
-  const stored = loadTopologyBaseline(BASELINE_DIR, label)
-  if (!stored) {
-    console.log(`No baseline found. Run "archmind baseline update" first.`)
-    process.exit(0)
-  }
+  const stored = requireBaseline(BASELINE_DIR, label, updateCommand("baseline update", projectRoot, flags))
 
   const result = verifyTopologyBaseline(current, stored)
 
@@ -47,7 +45,7 @@ export function runBaseline(subcommand: string | undefined, flags: Record<string
   for (const d of regressions) {
     console.error(`REGRESSION: ${d.route}`)
     if (d.lost_types.length > 0) console.error(`  lost: [${d.lost_types.join(", ")}]`)
-    const dangerGained = d.gained_types.filter((t) => ["unscoped_write", "unscoped_query"].includes(t))
+    const dangerGained = d.gained_types.filter((t) => DANGER_NODE_TYPES.includes(t))
     if (dangerGained.length > 0) console.error(`  danger appeared: [${dangerGained.join(", ")}]`)
   }
 
