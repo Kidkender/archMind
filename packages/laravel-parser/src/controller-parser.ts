@@ -5,10 +5,7 @@ import { parsePhpFile, findMethod } from "./php-source.js"
 import { extractReturnedResources } from "./resource-parser.js"
 import { classifyDispatch } from "./transaction-parser.js"
 import { isGuardClauseMethodNode } from "./guard-clause-parser.js"
-import {
-  analyzeWrites, callerKeyColumn, callerWrite, collectCallerVars, collectRequestVars,
-  isPureHandler, secretLookupColumn,
-} from "./side-effects.js"
+import { callerKeyColumn, callerWrite, collectCallerVars, isPureHandler, writesForeignRecord } from "./side-effects.js"
 import type { CallerVars } from "./side-effects.js"
 
 const _parser = new Parser()
@@ -267,20 +264,16 @@ export function parseControllerMethod(
 const INHERITED_RESPONSE_RE = /(Response|Json)$|^(respond|render|view|json)/i
 
 /**
- * Writing the caller's own record, or the record found by a secret, says nothing about
- * the other records the handler writes: those facts only hold when there are none.
+ * Writing the caller's own record says nothing about the other records the handler
+ * writes: that fact only holds when there are none.
  */
 function dropPartialAuthorization(
   calls: AuthorizeCall[],
   root: Parser.SyntaxNode,
   methodNode: Parser.SyntaxNode,
 ): AuthorizeCall[] {
-  if (!calls.some((c) => c.helper === CALLER_WRITE_HELPER || c.helper === SECRET_LOOKUP_HELPER)) return calls
-  const writes = analyzeWrites(root, methodNode)
-  return calls.filter((c) =>
-    !(c.helper === CALLER_WRITE_HELPER && writes.foreign) &&
-    !(c.helper === SECRET_LOOKUP_HELPER && writes.outsideSecret),
-  )
+  if (!calls.some((c) => c.helper === CALLER_WRITE_HELPER) || !writesForeignRecord(root, methodNode)) return calls
+  return calls.filter((c) => c.helper !== CALLER_WRITE_HELPER)
 }
 
 // ---- FormRequest authorize() body extraction --------------------------
@@ -478,7 +471,7 @@ function extractAuthorizeCalls(methodNode: Parser.SyntaxNode, modelParams: Model
   const results: AuthorizeCall[] = []
   const body = methodNode.childForFieldName("body")
   if (!body) return results
-  gatherAuthorizeCalls(body, results, modelParams, collectCallerVars(body), collectRequestVars(methodNode))
+  gatherAuthorizeCalls(body, results, modelParams, collectCallerVars(body))
   return results
 }
 
@@ -502,8 +495,6 @@ const MEMBER_CHECK_METHODS = new Set([
 const SELF_WRITE_METHODS = new Set(["delete", "update", "save", "create", "updateOrCreate", "forceDelete", "attach", "detach", "sync", "toggle"])
 // Label of the authorization fact for a write that only touches the caller's own record.
 const CALLER_WRITE_HELPER = "scoped to caller"
-// … and for a lookup keyed by a secret the caller must already hold.
-const SECRET_LOOKUP_HELPER = "lookup by secret"
 
 // Global helper functions that check permissions (BookStack's userCan()).
 const FUNCTION_HELPER_RE = /^(userCan\w*|user_can|authorize\w*|check\w*Permission\w*)$/
@@ -513,7 +504,6 @@ function gatherAuthorizeCalls(
   results: AuthorizeCall[],
   modelParams: ModelParam[],
   callerVars: CallerVars,
-  requestVars: Set<string>,
 ): void {
   if (node.type === "member_call_expression") {
     const obj  = node.childForFieldName("object")
@@ -580,21 +570,8 @@ function gatherAuthorizeCalls(
     }
   }
 
-  // A lookup keyed by an unguessable secret from the request
-  // (`PaymentHash::where('hash', $request->input('payment_hash'))`): holding the
-  // secret is the authorization, as with a signed URL.
-  const secretCol = secretLookupColumn(node, requestVars)
-  if (secretCol) {
-    results.push({
-      ability:   secretCol,
-      mechanism: node.text.slice(0, 160),
-      kind:      "helper",
-      helper:    SECRET_LOOKUP_HELPER,
-    })
-  }
-
   for (const child of node.children as Parser.SyntaxNode[]) {
-    gatherAuthorizeCalls(child, results, modelParams, callerVars, requestVars)
+    gatherAuthorizeCalls(child, results, modelParams, callerVars)
   }
 }
 

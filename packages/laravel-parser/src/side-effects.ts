@@ -293,43 +293,32 @@ function paramNames(method: Parser.SyntaxNode): string[] {
 }
 
 /**
- * Writes of a handler and of every same-class helper it reaches, at any depth:
- * - `foreign`: some record written is not provably the caller's;
- * - `outsideSecret`: some record written is neither the caller's nor reached from a
- *   record found by its secret (see secretLookupColumn).
- * Methods inherited from a trait or parent class are not in the file and not seen.
+ * True when the handler, or a same-class helper it reaches at any depth, writes a record
+ * that is not provably the caller's. Methods inherited from a trait or parent class are
+ * not in the file and not seen.
  */
-export function analyzeWrites(root: Parser.SyntaxNode, method: Parser.SyntaxNode): { foreign: boolean; outsideSecret: boolean } {
-  const result = { foreign: false, outsideSecret: false }
+export function writesForeignRecord(root: Parser.SyntaxNode, method: Parser.SyntaxNode): boolean {
   const visited = new Set<string>()
 
-  const visit = (m: Parser.SyntaxNode, callerParams: string[], secretParams: string[]): void => {
-    const key = [m.startIndex, ...callerParams, "|", ...secretParams].join(" ")
+  const visit = (m: Parser.SyntaxNode, callerParams: string[]): boolean => {
+    const key = [m.startIndex, ...callerParams].join(" ")
     const body = m.childForFieldName("body")
-    if (!body || visited.has(key)) return
+    if (!body || visited.has(key)) return false
     visited.add(key)
 
-    const callerVars = collectCallerVars(body, callerParams)
-    const secret = collectSecretVars(m, secretParams)
-    if (hasForeignWrite(body, callerVars)) result.foreign = true
-    if (hasWriteOutsideSecret(body, callerVars, secret)) result.outsideSecret = true
+    const vars = collectCallerVars(body, callerParams)
+    if (hasForeignWrite(body, vars)) return true
 
     const byName = new Map<string, SelfCall[]>()
     for (const call of selfCalls(body)) {
       if (call.name && !call.inherited) byName.set(call.name, [...(byName.get(call.name) ?? []), call])
     }
-    for (const [name, calls] of byName) {
+    return [...byName].some(([name, calls]) => {
       const helper = findMethod(root, name)
-      if (!helper) continue
-      visit(
-        helper,
-        paramsReceiving(helper, calls, (v) => exprOrigin(v, callerVars) === "caller"),
-        paramsReceiving(helper, calls, (v) => fromSecret(v, secret)),
-      )
-    }
+      return !!helper && visit(helper, paramsReceiving(helper, calls, (v) => exprOrigin(v, vars) === "caller"))
+    })
   }
-  visit(method, [], [])
-  return result
+  return visit(method, [])
 }
 
 // ---- Pure handler -------------------------------------------------------
@@ -420,23 +409,29 @@ interface Binding {
   source: Parser.SyntaxNode | null
   /** Closure parameters: the other arguments of that call (`array_map(fn ($id) => …, $ids)`). */
   siblings: Parser.SyntaxNode[]
+  /** Parameter of a closure kept for later (`$fn = function ($id) …`): it may get anything. */
+  unknown: boolean
 }
+
+// Functions that fill their third argument from the others: preg_match($re, $subject, $matches).
+const FILLS_THIRD_ARG_RE = /^\\?preg_match(_all)?$/i
 
 /**
  * Every binding in a body: assignments (`=`, `.=`, by reference, `$data['id'] = …`),
- * destructuring, `foreach` keys and values, and closure parameters.
+ * destructuring, `foreach` keys and values, closure parameters and `preg_match` results.
  */
 function collectBindings(body: Parser.SyntaxNode): Binding[] {
   const bindings: Binding[] = []
-  const bind = (node: Parser.SyntaxNode, source: Parser.SyntaxNode | null, siblings: Parser.SyntaxNode[] = []): void => {
+  const bind = (node: Parser.SyntaxNode, source: Parser.SyntaxNode | null, siblings: Parser.SyntaxNode[] = [], unknown = false): void => {
     if (node.type === "variable_name") {
-      bindings.push({ name: node.text, source, siblings })
+      bindings.push({ name: node.text, source, siblings, unknown })
       return
     }
-    for (const child of node.children as Parser.SyntaxNode[]) bind(child, source, siblings)
+    for (const child of node.children as Parser.SyntaxNode[]) bind(child, source, siblings, unknown)
   }
 
-  const walk = (node: Parser.SyntaxNode, source: Parser.SyntaxNode | null, siblings: Parser.SyntaxNode[]): void => {
+  const walk = (node: Parser.SyntaxNode, source: Parser.SyntaxNode | null, siblings: Parser.SyntaxNode[], stored: boolean): void => {
+    if (FUNCTION_NODE_RE.test(node.type)) stored = node.parent?.type !== "argument"
     if (/^(reference_|augmented_)?assignment_expression$/.test(node.type)) {
       let left = node.childForFieldName("left")
       const right = node.childForFieldName("right")
@@ -454,32 +449,35 @@ function collectBindings(body: Parser.SyntaxNode): Binding[] {
         if (bound) bind(child, iterated)
         if (child.type === "as") bound = true
       }
-    } else if (node.type === "simple_parameter") {
+    } else if (node.type === "simple_parameter" || node.type === "variadic_parameter") {
       const name = node.childForFieldName("name")
-      if (name) bind(name, source, siblings)
+      if (name) bind(name, source, siblings, stored)
     }
     if (CALL_NODES.has(node.type) || node.type === "function_call_expression") {
       source = node.childForFieldName("object")
       siblings = ((node.childForFieldName("arguments")?.namedChildren ?? []) as Parser.SyntaxNode[])
         .filter((a) => !FUNCTION_NODE_RE.test(a.firstNamedChild?.type ?? ""))
+      if (siblings[2] && FILLS_THIRD_ARG_RE.test(node.childForFieldName("function")?.text ?? "")) {
+        bind(siblings[2], null, siblings.slice(0, 2))
+      }
     }
-    for (const child of node.children as Parser.SyntaxNode[]) walk(child, source, siblings)
+    for (const child of node.children as Parser.SyntaxNode[]) walk(child, source, siblings, stored)
   }
-  walk(body, null, [])
+  walk(body, null, [], false)
   return bindings
 }
 
 /** Local variables holding request data or a route parameter (any method parameter). */
-export function collectRequestVars(method: Parser.SyntaxNode): Set<string> {
+function collectRequestVars(method: Parser.SyntaxNode): Set<string> {
   const vars = new Set<string>(paramNames(method))
   const body = method.childForFieldName("body")
   const bindings = body ? collectBindings(body) : []
   // Propagate until no new variable appears.
   for (let grew = true; grew; ) {
     grew = false
-    for (const { name, source, siblings } of bindings) {
+    for (const { name, source, siblings, unknown } of bindings) {
       if (vars.has(name)) continue
-      if ([source, ...siblings].some((n) => n !== null && requestDerived(n.text, vars))) {
+      if (unknown || [source, ...siblings].some((n) => n !== null && requestDerived(n.text, vars))) {
         vars.add(name)
         grew = true
       }
@@ -566,152 +564,4 @@ function bodyIsPure(node: Parser.SyntaxNode, requestVars: Set<string>): boolean 
     if (!bodyIsPure(child, requestVars)) return false
   }
   return true
-}
-
-// ---- Lookups keyed by an unguessable secret -------------------------------
-
-const SECRET_COLUMN_RE = /^(hash|token|secret|[\w]+_(hash|token|secret))$/i
-
-/**
- * `PaymentHash::where('hash', $request->input('payment_hash'))`, `->whereToken($request->token)`:
- * the caller must already hold the secret, which is the authorization. Returns the column.
- * The value must come from the request and be compared for equality (`!=` or `like` prove nothing).
- */
-export function secretLookupColumn(node: Parser.SyntaxNode, requestVars: Set<string>): string | null {
-  if (node.type !== "member_call_expression" && node.type !== "scoped_call_expression") return null
-  const name = node.childForFieldName("name")?.text ?? ""
-  const args = ((node.childForFieldName("arguments")?.namedChildren ?? []) as Parser.SyntaxNode[])
-    .filter((a) => a.type === "argument")
-    .map((a) => a.text)
-  let col = ""
-  let value: string | undefined
-  if (name === "where" || name === "firstWhere") {
-    col = args[0]?.match(/^['"]([\w.]+)['"]$/)?.[1]?.split(".").pop() ?? ""
-    if (args.length === 2) value = args[1]
-    else if (args.length === 3 && /^['"]=['"]$/.test(args[1])) value = args[2]
-  } else if (/^where[A-Z]\w*$/.test(name) && args.length === 1) {
-    col = name.slice(5).replace(/([a-z])([A-Z])/g, "$1_$2").toLowerCase()
-    value = args[0]
-  }
-  if (!SECRET_COLUMN_RE.test(col) || value === undefined) return null
-  return requestDerived(value, requestVars) ? col : null
-}
-
-/** Variables holding a record found by its secret, or something reached from it. */
-interface SecretVars { names: Set<string>; requestVars: Set<string> }
-
-// Steps that widen a query beyond the constraints before them.
-const WIDENING_STEP_RE = /^(or[A-Z]|union|whereNot|withoutGlobalScope)/
-
-/**
- * The expression is the record found by the secret, or is reached from it: a chain that
- * starts at such a record (`$hash->payment->service()`), or a query pinned to one
- * (`Invoice::whereIn('id', $hash->invoice_ids)`). Merely mentioning the record is not
- * enough: `Payment::where('hash_id', $hash->id)->orWhere('id', $request->id)`.
- */
-function fromSecret(node: Parser.SyntaxNode, secret: SecretVars): boolean {
-  switch (node.type) {
-    case "variable_name":
-      return secret.names.has(node.text)
-    case "parenthesized_expression":
-    case "member_access_expression":
-    case "nullsafe_member_access_expression":
-    case "subscript_expression": {
-      const inner = node.namedChildren[0] as Parser.SyntaxNode | undefined
-      return !!inner && fromSecret(inner, secret)
-    }
-    case "assignment_expression": {
-      const right = node.childForFieldName("right")
-      return !!right && fromSecret(right, secret)
-    }
-    case "conditional_expression": {
-      const branches = [node.childForFieldName("body"), node.childForFieldName("alternative")]
-      return branches.every((b) => b !== null && fromSecret(b, secret))
-    }
-    case "binary_expression": {
-      const sides = [node.childForFieldName("left"), node.childForFieldName("right")]
-      return node.childForFieldName("operator")?.text === "??" && sides.every((n) => n !== null && fromSecret(n, secret))
-    }
-    case "object_creation_expression":
-    case "function_call_expression":
-      return valueFromSecret(node, secret)
-  }
-  if (!CALL_NODES.has(node.type)) return false
-
-  // Walk the call chain down to its root, looking for a constraint on the secret's record.
-  let pinned = false
-  let root = node
-  let step: Parser.SyntaxNode | null = node
-  while (step && CALL_NODES.has(step.type)) {
-    if (WIDENING_STEP_RE.test(step.childForFieldName("name")?.text ?? "")) return false
-    if (secretLookupColumn(step, secret.requestVars) !== null || pinsToSecret(step, secret)) pinned = true
-    root = step
-    step = step.childForFieldName("object")
-  }
-  if (pinned) return true
-  // Same-class helper (`$this->hydrate($hash)`) or factory (`PaymentFactory::create($hash->…)`)
-  // — judged on the arguments of that first call, not on the rest of the chain.
-  const isHelper  = step?.text === "$this"
-  const isFactory = step === null && /^(create|make|from|build)/.test(root.childForFieldName("name")?.text ?? "")
-  if (isHelper || isFactory) {
-    const args = root.childForFieldName("arguments")
-    return !!args && valueFromSecret(args, secret)
-  }
-  return step !== null && fromSecret(step, secret)
-}
-
-/** `->where('hash_id', $hash->id)`, `->whereIn('id', $hash->ids)`, `::find($hash->payment_id)`. */
-function pinsToSecret(call: Parser.SyntaxNode, secret: SecretVars): boolean {
-  const name = call.childForFieldName("name")?.text ?? ""
-  const args = ((call.childForFieldName("arguments")?.namedChildren ?? []) as Parser.SyntaxNode[])
-    .filter((a) => a.type === "argument")
-  let value: Parser.SyntaxNode | undefined
-  if (/^(find|findOrFail|whereKey)$/.test(name)) value = args[0]
-  else if (/^(where|firstWhere|whereIn)$/.test(name)) {
-    if (args.length === 2) value = args[1]
-    else if (args.length === 3 && /^['"]=['"]$/.test(args[1].text)) value = args[2]
-  } else if (/^where[A-Z]\w*Id$/.test(name) && args.length === 1) value = args[0]
-  return value !== undefined && valueFromSecret(value, secret)
-}
-
-/** The value is computed from the secret's record and from no other request data. */
-function valueFromSecret(node: Parser.SyntaxNode, secret: SecretVars): boolean {
-  if (!(node.text.match(/\$\w+/g) ?? []).some((v) => secret.names.has(v))) return false
-  const others = new Set([...secret.requestVars].filter((v) => !secret.names.has(v)))
-  return !requestDerived(node.text, others)
-}
-
-function collectSecretVars(method: Parser.SyntaxNode, secretParams: string[]): SecretVars {
-  const body = method.childForFieldName("body")
-  const bindings = body ? collectBindings(body) : []
-
-  // Start from every assigned variable and drop those with a source outside the secret's
-  // record, until stable. `$payment = $payment->service()` keeps what $payment already was.
-  const names = new Set([...bindings.map((b) => b.name), ...secretParams])
-  for (const p of paramNames(method)) if (!secretParams.includes(p)) names.delete(p)
-  const secret = { names, requestVars: collectRequestVars(method) }
-  for (let changed = true; changed; ) {
-    changed = false
-    for (const b of bindings) {
-      if (names.has(b.name) && !(b.source && fromSecret(b.source, secret))) {
-        names.delete(b.name)
-        changed = true
-      }
-    }
-  }
-  return secret
-}
-
-/** A write to a record that is neither the caller's nor reached from the secret's record. */
-function hasWriteOutsideSecret(node: Parser.SyntaxNode, callerVars: CallerVars, secret: SecretVars): boolean {
-  const name = CALL_NODES.has(node.type) ? node.childForFieldName("name")?.text ?? "" : ""
-  if ((RECORD_WRITES.has(name) || WRITE_METHODS.has(name)) && isForeign(node, callerVars)) {
-    const target = node.childForFieldName("object")
-    const args   = node.childForFieldName("arguments")
-    // PaymentFactory::create($payment_hash->…), Job::dispatch($payment): a new record or job
-    // built from it. `Invoice::whereIn('id', $ids)->update([…])` writes other records.
-    const buildsNew = !target && (!RECORD_WRITES.has(name) || /^(create|insert)/.test(name))
-    if (!(target && fromSecret(target, secret)) && !(buildsNew && args && valueFromSecret(args, secret))) return true
-  }
-  return (node.children as Parser.SyntaxNode[]).some((child) => hasWriteOutsideSecret(child, callerVars, secret))
 }

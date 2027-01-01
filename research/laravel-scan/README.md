@@ -34,19 +34,22 @@ Precision on all 63: **39 (62%)** are worth a reviewer's attention; **24 (38%)**
 (published with 0.11.0 as 38 / 25, before `connected_account/gmail` was reclassified).
 None is a confirmed vulnerability — do not market this as "found N vulnerabilities".
 
-The second-pass false positives point at four detector gaps (fixed since, see below): handlers with no side
+The second-pass false positives point at four detector gaps (three closed since, see below): handlers with no side
 effect, actions only on `auth()->user()` or the contact's own client, lookups keyed by an unguessable
 secret, and caller-scoped queries inside a called helper method.
 
-## After closing the four gaps (2027-01-01, branch `fix/laravel-detector-gaps`)
+## After closing three of the four gaps (2027-01-01, branch `fix/laravel-detector-gaps`)
 
-Same five repos and command. HIGH+CRITICAL: **63 → 51** (invoiceninja 60 → 48, koel 3, the others 0).
+Same five repos and command. HIGH+CRITICAL: **63 → 52** (invoiceninja 60 → 49, koel 3, the others 0).
 
-- The 12 findings dropped were all triaged as false positives: `system_logs` ×4, `check_subdomain`,
+- The 11 findings dropped were all triaged as false positives: `system_logs` ×4, `check_subdomain`,
   `filters/{entity}`, `self-update/check_version`, `subscriptions/steps/check`, `companies/current`,
-  `connected_account`, client `payments/credit_response`, client `quotes/download`.
+  `connected_account`, client `quotes/download`.
 - No finding triaged as worth a look was dropped, and no new HIGH/CRITICAL finding appeared.
-- Precision on the remaining 51: **39 (76%)** worth a look, 12 (24%) false positives.
+- Precision on the remaining 52: **39 (75%)** worth a look, 13 (25%) false positives.
+- Lookups keyed by an unguessable secret are still reported (client `payments/credit_response`). A rule was
+  tried and removed: telling which writes the secret covers needed guesses that could hide real gaps, to
+  drop one finding.
 - These are the apps the rules were written against: precision on an unseen app is not measured.
 
 ## What was wrong, and the fix (each with a test in laravel-parser / explainer)
@@ -91,6 +94,6 @@ Same five repos and command. HIGH+CRITICAL: **63 → 51** (invoiceninja 60 → 4
 ## Exit bar status
 
 Set in the first version of this file: "≥ 70% real or worth a look, and no app > ~30 HIGH/CRITICAL without config".
-- Precision bar: **met** after closing the four gaps — 76% on the remaining 51 (0.11.0: 62% on 63).
-- Volume bar: met for 4 of 5 apps; invoiceninja has 48 (28 are one report pattern). An `archmind.json`
+- Precision bar: **met** after closing three of the four gaps — 75% on the remaining 52 (0.11.0: 62% on 63).
+- Volume bar: met for 4 of 5 apps; invoiceninja has 49 (28 are one report pattern). An `archmind.json`
   `ignoreFindings` or a per-route ignore would bring it under; not added.
