@@ -539,6 +539,8 @@ describe("only known-safe handlers lose the finding", () => {
     put(`app/Http/Controllers/${name}.php`, `<?php
 namespace App\\Http\\Controllers;
 class ${name} extends Controller {
+  private function payload() { return request()->all(); }
+  private function label() { return trim(request('name')); }
 ${Object.entries(handlers).map(([k, v]) => `  public function ${k}(Request $request) { ${v} return response()->json([]); }`).join("\n")}
 }
 `)
@@ -559,11 +561,15 @@ ${Object.entries(handlers).map(([k, v]) => `  public function ${k}(Request $requ
     helperFunction: `cancel_all_orders();`,
     constructor:    `new OrderPurger();`,
     callableName:   `collect([1])->map('cancel_order');`,
+    secondHalf:     `PaymentService::validateAndCharge($request->id);`,
+    makeAnything:   `OrderFactory::make($request->all());`,
     filterCallable: `array_filter([1], 'cancel_order');`,
     readsByRequest: `$o = Order::find(request('id'));`,
   }
   const READS: Record<string, string> = {
     configuredFile: `$v = trim(file_get_contents(config('app.version_url')));`,
+    makeValue:      `$v = Validator::make($request->all(), ['a' => 'required']); $h = Hash::make($request->password);`,
+    orFail:         `$v = ThingService::checkOrFail($request->id);`,
     ruleObject:     `request()->validate(['steps' => ['required', new Steps()]]);`,
     redirect:       `if (!auth()->user()) { return redirect()->route('login'); }`,
     logging:        `Log::info('seen', ['ip' => $request->ip()]);`,
@@ -592,6 +598,17 @@ ${Object.entries(handlers).map(([k, v]) => `  public function ${k}(Request $requ
     massVariable:    `$data = $request->all(); $data['name'] = 'x'; $user->update($data);`,
     massMerged:      `$user->update(array_merge(['name' => 'x'], $request->all()));`,
     massSpread:      `$user->update(['name' => 'x', ...$request->all()]);`,
+    onlyRequestKeys: `$user->update($request->only($request->input('fields')));`,
+    onlyVariable:    `$f = $request->input('fields'); $user->update($request->only($f));`,
+    chainedFill:     `$user->fill(['name' => 'x'])->forceFill($request->all())->save();`,
+    chainedVariable: `$same = $user->fill(['name' => 'x']); $same->update($request->all());`,
+    helperPayload:   `$user->update($this->payload());`,
+    helperVariable:  `$data = $this->payload(); $user->update($data);`,
+    helperSpread:    `$user->update(['name' => 'x', ...$this->payload()]);`,
+    helperLoop:      `foreach ($this->payload() as $row) { $user->update($row); }`,
+    arrayAccess:     `$user[$request->input('k')] = $request->input('v'); $user->save();`,
+    newQuery:        `$user->newQuery()->update(['name' => 'x']);`,
+    staticQuery:     `$user::where('id', '>', 1)->delete();`,
     requestKey:      `$user->update([$request->input('k') => $request->input('v')]);`,
     requestSubscript: `$data = []; $data[$request->input('k')] = 1; $user->update($data);`,
   }
@@ -600,6 +617,10 @@ ${Object.entries(handlers).map(([k, v]) => `  public function ${k}(Request $requ
     property:     `$user->name = $request->input('name');`,
     ownRelation:  `$user->posts()->where('id', $request->id)->delete();`,
     ownRecord:    `$post = $user->posts()->find($request->id); $post->delete();`,
+    chained:      `$user->fill($request->only('name', 'email'))->save();`,
+    arrayColumn:  `$user['name'] = $request->input('name');`,
+    helperValue:  `$user->update(['name' => $this->label()]);`,
+    constant:     `$data = ['seen' => 1]; $user->update($data);`,
     validated:    `$user->update($request->validated());`,
     fromVariable: `$data = $request->only(['name']); $data['email'] = $request->email; $user->update($data);`,
     merged:       `$user->update(array_filter(array_merge($request->only(['name']), ['seen' => 1])));`,
@@ -628,9 +649,12 @@ ${Object.entries(handlers).map(([k, v]) => `  public function ${k}(Request $requ
     otherWrite:  `$n = Post::query()->where('user_id', ME)->count(); Invoice::find($request->id)->delete();`,
     requestUser: `Post::query()->where('user_id', $request->input('u', ME))->delete();`,
     fallback:    `Post::query()->where('user_id', $request->u ?? ME)->delete();`,
+    manager:     `Post::query()->where('user_id', $user->manager_id)->delete();`,
+    companyHead: `Post::query()->where('user_id', $user->company->owner_id)->delete();`,
     magicWhere:  `Post::query()->whereUserId($request->input('u', ME))->delete();`,
   }
   const OWN: Record<string, string> = {
+    ownColumn:   `Invoice::query()->where('client_id', $user->client_id)->delete();`,
     own:         `Post::query()->where('user_id', ME)->where('id', $request->id)->delete();`,
     ownOperator: `Post::query()->where('user_id', '=', ME)->delete();`,
     ownMagic:    `Post::query()->whereUserId(ME)->delete();`,

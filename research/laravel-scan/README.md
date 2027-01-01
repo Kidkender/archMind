@@ -95,6 +95,10 @@ Same five repos and command. HIGH+CRITICAL: **63 → 55** (invoiceninja 60 → 5
   job, an external SDK) is reported.
 - `$user->update($request->validated())` counts as self-service even when the FormRequest rules let a role
   column through: the rules are not read.
+- `$user->posts()->first()->update($request->all())` counts as self-service: the caller edits their own record,
+  but may also change a column such as its `user_id`.
+- A relation of the caller that leads to other users (`$user->friends()`, `$user->managedUsers()`) counts as the
+  caller's own records: the relation is not resolved.
 - MEDIUM/LOW findings were not triaged.
 
 ## Exit bar status

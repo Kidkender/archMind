@@ -143,7 +143,14 @@ export function collectCallerVars(body: Parser.SyntaxNode | null, callerParams: 
 const SAME_RECORD_STEPS_RE =
   /^(\??->(where\w*|find\w*|first\w*|sole|latest|oldest|orderBy\w*|with|withTrashed|create|make|updateOrCreate)\u0001)*$/
 
+// Model methods that return the model itself: $user->fill([…])->forceFill([…])->save().
+const FLUENT_STEP_RE = /^(fill|forceFill|setAttribute|fresh|refresh|load|loadMissing|makeVisible|makeHidden)$/
+
 function exprOrigin(node: Parser.SyntaxNode, vars: CallerVars): VarOrigin {
+  for (let object = node.childForFieldName("object"); object; object = node.childForFieldName("object")) {
+    if (!CALL_NODES.has(node.type) || !FLUENT_STEP_RE.test(node.childForFieldName("name")?.text ?? "")) break
+    node = object
+  }
   if (node.type === "assignment_expression") {
     const right = node.childForFieldName("right")
     return right ? exprOrigin(right, vars) : "other"
@@ -174,6 +181,8 @@ const REL_SUFFIX = "(?![\\w])(?:\\s*\\??->\\s*(?<rel>\\w+)\\s*\\(\\))?"
 const CALLER_CHAIN_RE = new RegExp(`^(?:${CALLER_EXPR_RE.source})${REL_SUFFIX}`)
 const VAR_CHAIN_RE = new RegExp(`^(?<head>\\$\\w+)${REL_SUFFIX}`)
 
+const TABLE_STEP_RE = /^(new[A-Z]\w*|query|replicate)$/
+
 /** The node starts with the caller, optionally followed by ONE relation call (`rel`). */
 function callerChain(node: Parser.SyntaxNode, vars: CallerVars): { matched: string; rel?: string } | null {
   let m = node.text.match(CALLER_CHAIN_RE)
@@ -181,6 +190,8 @@ function callerChain(node: Parser.SyntaxNode, vars: CallerVars): { matched: stri
     m = node.text.match(VAR_CHAIN_RE)
     if (!m || vars.origin(m.groups!.head, node.startIndex) !== "caller") return null
   }
+  // $user::where(…) and $user->newQuery() start from the whole table, not from the caller
+  if (/^\s*::/.test(node.text.slice(m[0].length)) || TABLE_STEP_RE.test(m.groups?.rel ?? "")) return null
   return { matched: m[0], rel: m.groups?.rel }
 }
 
@@ -214,7 +225,7 @@ export function narrowsToCaller(call: Parser.SyntaxNode, vars: CallerVars): bool
     if (args.length === 3 && !/^['"]=['"]$/.test(args[1].text)) return false
     value = args[args.length - 1]
   } else if (args.length !== 1) return false
-  if (!value || !isCallerValue(value, vars)) return false
+  if (!value || !isCallerValue(value, callerKeyColumn(call, vars) ?? "", vars)) return false
   // Down to the start of the chain, then up to its end.
   for (let n: Parser.SyntaxNode | null = call; n && CALL_NODES.has(n.type); n = n.childForFieldName("object")) {
     if (WIDENING_STEP_RE.test(n.childForFieldName("name")?.text ?? "")) return false
@@ -230,13 +241,18 @@ export function narrowsToCaller(call: Parser.SyntaxNode, vars: CallerVars): bool
 }
 
 const CALLER_VALUE_RE = new RegExp(
-  `^(?:\\((?:int|string)\\))?(?:${CALLER_EXPR_RE.source}|(?<head>\\$\\w+))(?:\\??->\\w+)*(?:\\??->(?:getKey|getAuthIdentifier)\\(\\))?$`,
+  `^(?:\\((?:int|string)\\))?(?:${CALLER_EXPR_RE.source}|(?<head>\\$\\w+))(?:\\??->(?:(?<prop>\\w+)|(?:getKey|getAuthIdentifier)\\(\\)))?$`,
 )
 
-/** The whole expression is the caller or one of its properties: `auth()->id()`, `$user->client_id`. */
-function isCallerValue(node: Parser.SyntaxNode, vars: CallerVars): boolean {
+/**
+ * The whole expression is the caller's own key (`auth()->id()`, `$user->id`) or its value
+ * of the same column (`client_id` for `whereClientId`). `$user->manager_id` and
+ * `$user->company->owner_id` are ids of other users.
+ */
+function isCallerValue(node: Parser.SyntaxNode, column: string, vars: CallerVars): boolean {
   const m = node.text.replace(/\s+/g, "").match(CALLER_VALUE_RE)
   if (!m) return false
+  if (m.groups?.prop && m.groups.prop !== "id" && m.groups.prop !== column) return false
   return !m.groups?.head || vars.origin(m.groups.head, node.startIndex) === "caller"
 }
 
@@ -313,6 +329,7 @@ function hasForeignEffect(node: Parser.SyntaxNode, scope: Scope): boolean {
   }
   if (node.type === "object_creation_expression" && !creationIsPure(node, scope.requestVars)) return true
   if (UNKNOWN_EFFECT_NODES.has(node.type)) return true
+  if (writesRequestKey(node, scope)) return true
   const property = writtenProperty(node)
   if (property && !isOwnProperty(property, scope.vars)) return true
   return (node.children as Parser.SyntaxNode[]).some((child) => hasForeignEffect(child, scope))
@@ -333,7 +350,7 @@ function isForeignCall(call: Parser.SyntaxNode, scope: Scope): boolean {
   // X::where('user_id', auth()->id())->update(…): only the caller's rows
   const scoped = wholeChain(call).some((step) => callerKeyColumn(step, vars) && narrowsToCaller(step, vars))
   if (own || scoped) {
-    if (hops(call).some((h) => SHARED_PARENT_RE.test(h) || ACCESS_RELATION_RE.test(h))) return true
+    if (hops(call).some((h) => SHARED_PARENT_RE.test(h) || ACCESS_RELATION_RE.test(h) || (own && TABLE_STEP_RE.test(h)))) return true
     if (MASS_WRITE_RE.test(name) && writesUnknownColumns(call, scope)) return true
     if (RECORD_WRITES.has(name) || VALUE_READS.has(name) || QUERY_READ_RE.test(name)) return false
     // $user->posts(), $user->markEmailAsVerified(); but not $user->assignRole(…) or $user->approve($order)
@@ -347,8 +364,8 @@ const MASS_WRITE_RE = /^(update|updateQuietly|updateOrFail|fill|forceFill)$/
 
 /**
  * `$user->update($request->all())`: the request picks the columns written on the caller,
- * `role` included. Accepted: literal arrays, `only(…)`, validated data, and variables or
- * merges made of these.
+ * `role` included. Accepted: literal arrays, `only(…)` with literal names, validated data,
+ * and variables or merges made of these. What a helper returns is unknown.
  */
 function writesUnknownColumns(call: Parser.SyntaxNode, { vars, requestVars, body }: Scope): boolean {
   const target = call.childForFieldName("object")
@@ -358,7 +375,6 @@ function writesUnknownColumns(call: Parser.SyntaxNode, { vars, requestVars, body
 }
 
 function hasKnownColumns(node: Parser.SyntaxNode, requestVars: Set<string>, body: Parser.SyntaxNode, seen: Set<string>): boolean {
-  if (!requestDerived(node.text, requestVars)) return true
   const known = (n: Parser.SyntaxNode | null | undefined): boolean => !!n && hasKnownColumns(n, requestVars, body, seen)
 
   if (node.type === "array_creation_expression") {
@@ -369,12 +385,17 @@ function hasKnownColumns(node: Parser.SyntaxNode, requestVars: Set<string>, body
       return value === undefined || !requestDerived(key.text, requestVars)
     })
   }
-  if (CALL_NODES.has(node.type)) return /^(only|validated|validate)$/.test(node.childForFieldName("name")?.text ?? "")
+  if (CALL_NODES.has(node.type)) {
+    const name = node.childForFieldName("name")?.text ?? ""
+    if (/^(validated|validate)$/.test(name)) return true
+    if (name === "only" && LITERAL_NAMES_RE.test(callArgs(node))) return true
+  }
   if (node.type === "function_call_expression" && /^\\?array_(merge|filter)$/.test(node.childForFieldName("function")?.text ?? "")) {
     const args = (node.childForFieldName("arguments")?.namedChildren ?? []) as Parser.SyntaxNode[]
     return args.every((a) => FUNCTION_NODE_RE.test(a.firstNamedChild?.type ?? "") || known(a.firstNamedChild))
   }
-  if (node.type !== "variable_name") return false
+  // $this->payload() may return $request->all()
+  if (node.type !== "variable_name") return !requestDerived(node.text, requestVars) && !hasSelfCall(node)
 
   // $data: every value it gets must have known columns, and there must be one
   if (seen.has(node.text)) return true
@@ -391,17 +412,35 @@ function hasKnownColumns(node: Parser.SyntaxNode, requestVars: Set<string>, body
         assigned = true
         if (requestDerived(left.text.slice(node.text.length), requestVars)) return false
       } else if (left?.type === "list_literal" && left.text.includes(node.text)) return false
+    } else if (n.type === "foreach_statement" && n.namedChildren.slice(1, -1).some((c) => c.text.includes(node.text))) {
+      if (hasSelfCall(n.namedChildren[0] as Parser.SyntaxNode)) return false
     }
     return (n.children as Parser.SyntaxNode[]).every(walk)
   }
-  return walk(body) && assigned
+  return walk(body) && (assigned || !requestDerived(node.text, requestVars))
 }
+
+// Column names written in the code: only('name', 'email'), only(['name']).
+const LITERAL_NAMES_RE = /^\((?:[\s[\],]|'[\w.-]+'|"[\w.-]+")*\)$/
+
+const hasSelfCall = (node: Parser.SyntaxNode): boolean =>
+  (CALL_NODES.has(node.type) && isSelfCall(node)) || (node.children as Parser.SyntaxNode[]).some(hasSelfCall)
 
 /** First expression of a call chain: `$post` in `$post->comments()->delete()`. */
 function chainBase(call: Parser.SyntaxNode): Parser.SyntaxNode {
   let base = call
   for (let n = base.childForFieldName("object"); n; n = n.childForFieldName("object")) base = n
   return base
+}
+
+/** `$user[$request->input('k')] = …`: the request picks the column written on a record. */
+function writesRequestKey(node: Parser.SyntaxNode, { vars, requestVars }: Scope): boolean {
+  if (!/^(reference_|augmented_)?assignment_expression$/.test(node.type)) return false
+  const left = node.childForFieldName("left")
+  const record = left?.type === "subscript_expression" ? left.namedChildren[0] as Parser.SyntaxNode : null
+  return record?.type === "variable_name"
+    && vars.origin(record.text, record.startIndex) !== "other"
+    && requestDerived(left!.text.slice(record.text.length), requestVars)
 }
 
 /** `$user->name = …` on the caller or an owned record, or a property of the controller. */
@@ -533,14 +572,15 @@ export function reachesBeyondCaller(
 // Calls safe by name, even with request data: predicates that answer a question
 // (checkDomainAvailable, isValid, exists…) or response builders. The prefix must
 // be a whole word: cancelOrder is not can…, checkout not check…, issueRefund not is…,
-// withdraw not with…. checkIn/checkOut and …AndSave/…OrCreate change state as well.
+// withdraw not with…. checkIn/checkOut change state as well,
+// and so may the second half of validateAndCharge or checkOrCreate.
 const READ_PREDICATE_RE =
-  /^(?!check(In|Out)(?![a-z]))(?!\w*(And|Or)(Save|Store|Create|Update|Delete|Remove|Send|Dispatch)(?![a-z]))((check|is|has|can|exists|validate|validated|valid|contains|matches|json|view|header|with|withHeaders|noContent|response|ctrans|trans)(?![a-z])|make$|__$)/
+  /^(?!check(In|Out)(?![a-z]))(?!\w*(And|Or)(?!(Fail|New|Null)(?![a-z]))[A-Z])((check|is|has|can|exists|validate|validated|valid|contains|matches|json|view|header|with|withHeaders|noContent|response|ctrans|trans)(?![a-z])|__$)/
 
 // Steps that only read, and are safe as long as no request data picks the record:
 // Order::find($request->id) may return anyone's order.
 const QUERY_READ_RE =
-  /^(?!\w*(And|Or)(Save|Store|Create|Update|Delete|Remove|Send|Dispatch)(?![a-z]))((where|find|first|with|without|orderBy|get|only|select|group|load)(?![a-z])\w*|user|id|guard|query|sole|latest|oldest|limit|take|skip|paginate|simplePaginate|value|sum|min|max|avg|fresh|refresh|toString|lookup|now|today|parse|\w+To(Array|String))$/
+  /^(?!\w*(And|Or)(?!(Fail|New|Null)(?![a-z]))[A-Z])((where|find|first|with|without|orderBy|get|only|select|group|load)(?![a-z])\w*|user|id|guard|query|sole|latest|oldest|limit|take|skip|paginate|simplePaginate|value|sum|min|max|avg|fresh|refresh|toString|lookup|now|today|parse|\w+To(Array|String))$/
 
 // Steps on a value that only read or shape it.
 const VALUE_READS = new Set([
@@ -577,6 +617,9 @@ const READ_FUNCTIONS = new Set([
   "ctrans", "trans", "trans_choice", "__", "collect", "optional", "data_get", "filled", "blank", "validator", "e",
   "request", "auth", "app", "info", "logger", "nlog", "report", "class_basename", "get_class", "method_exists",
 ])
+
+// X::make() that only builds a value. OrderFactory::make($request->all()) may do anything.
+const VALUE_MAKER_RE = /^\\?(\w+\\)*(Validator|Hash|Collection|Response|View|Carbon|\w+(Resource|Collection))$|^app\(\)$/
 
 // Facades that act outside the application even through a read-looking name (Http::get).
 const ACTING_FACADE_RE = /^\\?(Http|Process|Artisan|Mail|Notification|Bus|Queue|Event|Broadcast)::/
@@ -742,7 +785,7 @@ function callIsPure(node: Parser.SyntaxNode, requestVars: Set<string>): boolean 
   if (ACTING_FACADE_RE.test(node.text)) return false
   if (/^(\$request|\$this->request|request\(\))$/.test(target)) return REQUEST_READS.has(name)
   if (RESPONSE_CHAIN_RE.test(node.text)) return !FILE_RESPONSE_RE.test(name) || !requestDerived(callArgs(node), requestVars)
-  if (READ_PREDICATE_RE.test(name)) return true
+  if (READ_PREDICATE_RE.test(name) || (name === "make" && VALUE_MAKER_RE.test(target))) return true
   if (requestDerived(callArgs(node), requestVars)) return false
   // $items->map('cancel_order'): a callable given by name
   if (/^(map|filter)$/.test(name) && /^\(\s*['"[]/.test(callArgs(node))) return false
