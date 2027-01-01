@@ -46,6 +46,10 @@ export function detectMissingAuthorization(
   // the route doesn't load some other record by ID (no route-bound resource).
   if (SELF_SERVICE_PATH.test(graph.path ?? "") && !q.data().resources().exists()) return []
 
+  // The parser found no side effect: nothing is written, and request data only
+  // reaches read-only checks. There is no mutation to authorize.
+  if (graph.annotations?.some((a) => a.type === "no_side_effect")) return []
+
   const gateFact = authFacts.find((f) => f.layer === "middleware")!
   const evidence: Evidence[] = [
     {

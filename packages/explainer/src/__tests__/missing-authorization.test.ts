@@ -104,4 +104,20 @@ describe("detectMissingAuthorization", () => {
     const findings = detectMissingAuthorization(facts, UNAUTHENTICATED_DELETE)
     expect(findings).toHaveLength(0)
   })
+
+  test("does NOT fire when the parser found no side effect", () => {
+    const graph: IntermediateExecutionGraph = {
+      ...AUTH_ONLY_DELETE,
+      annotations: [{ type: "no_side_effect", nodes: ["ctrl_product_destroy"], description: "writes nothing", severity: "info", confidence: "MEDIUM" }],
+    }
+    expect(detectMissingAuthorization(extractAuthorizationFacts(graph), graph)).toHaveLength(0)
+  })
+
+  test("still fires when another annotation is present", () => {
+    const graph: IntermediateExecutionGraph = {
+      ...AUTH_ONLY_DELETE,
+      annotations: [{ type: "queue", nodes: ["ctrl_product_destroy"], description: "queued", severity: "info", confidence: "LOW" }],
+    }
+    expect(detectMissingAuthorization(extractAuthorizationFacts(graph), graph)).toHaveLength(1)
+  })
 })
