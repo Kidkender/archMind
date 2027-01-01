@@ -199,16 +199,22 @@ export function callerKeyColumn(call: Parser.SyntaxNode, vars: CallerVars): stri
   return /_id$/.test(col) && !SHARED_KEY_RE.test(col) && mentionsCaller(args, vars) ? col : null
 }
 
-/** The caller is named by an expression (`auth()->id()`), not only through a variable. */
-export function namesCallerDirectly(call: Parser.SyntaxNode): boolean {
-  return CALLER_EXPR_RE.test(call.childForFieldName("arguments")?.text ?? "")
-}
-
-/** The filter is an equality and no later step widens the query (`orWhere`, `union`…). */
-export function narrowsToCaller(call: Parser.SyntaxNode): boolean {
+/**
+ * The filter compares the column with the caller and nothing else, and no later step
+ * widens the query (`orWhere`, `union`…). `where('user_id', $request->input('u', auth()->id()))`
+ * mentions the caller, but the request picks the user.
+ */
+export function narrowsToCaller(call: Parser.SyntaxNode, vars: CallerVars): boolean {
   const args = ((call.childForFieldName("arguments")?.namedChildren ?? []) as Parser.SyntaxNode[])
     .filter((a) => a.type === "argument")
-  if (args.length === 3 && !/^['"]=['"]$/.test(args[1].text)) return false
+  if (args.some((a) => a.childForFieldName("name"))) return false // named arguments: order unknown
+  let value = args[0]
+  if (call.childForFieldName("name")?.text === "where") {
+    if (args.length < 2 || args.length > 3) return false // a fourth argument may be 'or'
+    if (args.length === 3 && !/^['"]=['"]$/.test(args[1].text)) return false
+    value = args[args.length - 1]
+  } else if (args.length !== 1) return false
+  if (!value || !isCallerValue(value, vars)) return false
   // Down to the start of the chain, then up to its end.
   for (let n: Parser.SyntaxNode | null = call; n && CALL_NODES.has(n.type); n = n.childForFieldName("object")) {
     if (WIDENING_STEP_RE.test(n.childForFieldName("name")?.text ?? "")) return false
@@ -221,6 +227,17 @@ export function narrowsToCaller(call: Parser.SyntaxNode): boolean {
     step = p
   }
   return true
+}
+
+const CALLER_VALUE_RE = new RegExp(
+  `^(?:\\((?:int|string)\\))?(?:${CALLER_EXPR_RE.source}|(?<head>\\$\\w+))(?:\\??->\\w+)*(?:\\??->(?:getKey|getAuthIdentifier)\\(\\))?$`,
+)
+
+/** The whole expression is the caller or one of its properties: `auth()->id()`, `$user->client_id`. */
+function isCallerValue(node: Parser.SyntaxNode, vars: CallerVars): boolean {
+  const m = node.text.replace(/\s+/g, "").match(CALLER_VALUE_RE)
+  if (!m) return false
+  return !m.groups?.head || vars.origin(m.groups.head, node.startIndex) === "caller"
 }
 
 const WIDENING_STEP_RE = /^(or[A-Z]|union|whereNot|withoutGlobalScope)/
@@ -256,7 +273,7 @@ const NON_RECORD_STORE_RE = /^((Cache|Session|Cookie|Storage|File|Redis)::|(sess
 const OWN_SESSION_RE = /^(Auth::|auth\()/
 
 /** What is known about the local variables of one method body. */
-interface Scope { vars: CallerVars; requestVars: Set<string> }
+interface Scope { vars: CallerVars; requestVars: Set<string>; body: Parser.SyntaxNode }
 
 /** Every call of the chain `call` is part of, from its end down to its start. */
 function wholeChain(call: Parser.SyntaxNode): Parser.SyntaxNode[] {
@@ -301,7 +318,8 @@ function hasForeignEffect(node: Parser.SyntaxNode, scope: Scope): boolean {
   return (node.children as Parser.SyntaxNode[]).some((child) => hasForeignEffect(child, scope))
 }
 
-function isForeignCall(call: Parser.SyntaxNode, { vars, requestVars }: Scope): boolean {
+function isForeignCall(call: Parser.SyntaxNode, scope: Scope): boolean {
+  const { vars, requestVars } = scope
   const nameNode = call.childForFieldName("name")
   if (nameNode?.type !== "name") return true // $model->$action()
   if (isSelfCall(call)) return false         // its body is checked on its own
@@ -313,15 +331,70 @@ function isForeignCall(call: Parser.SyntaxNode, { vars, requestVars }: Scope): b
   const own = callerChain(call, vars) !== null
     || (base.type === "variable_name" && vars.origin(base.text, base.startIndex) === "owned")
   // X::where('user_id', auth()->id())->update(…): only the caller's rows
-  const scoped = wholeChain(call).some((step) => callerKeyColumn(step, vars) && narrowsToCaller(step))
+  const scoped = wholeChain(call).some((step) => callerKeyColumn(step, vars) && narrowsToCaller(step, vars))
   if (own || scoped) {
     if (hops(call).some((h) => SHARED_PARENT_RE.test(h) || ACCESS_RELATION_RE.test(h))) return true
+    if (MASS_WRITE_RE.test(name) && writesUnknownColumns(call, scope)) return true
     if (RECORD_WRITES.has(name) || VALUE_READS.has(name) || QUERY_READ_RE.test(name)) return false
     // $user->posts(), $user->markEmailAsVerified(); but not $user->assignRole(…) or $user->approve($order)
     return ACCESS_METHOD_RE.test(name) || requestDerived(args, requestVars)
   }
   if (OWN_SESSION_RE.test(call.text) && /^(logout|logoutOtherDevices|logoutCurrentDevice)$/.test(name)) return false
   return !NON_RECORD_STORE_RE.test(call.text) || requestDerived(args, requestVars)
+}
+
+const MASS_WRITE_RE = /^(update|updateQuietly|updateOrFail|fill|forceFill)$/
+
+/**
+ * `$user->update($request->all())`: the request picks the columns written on the caller,
+ * `role` included. Accepted: literal arrays, `only(…)`, validated data, and variables or
+ * merges made of these.
+ */
+function writesUnknownColumns(call: Parser.SyntaxNode, { vars, requestVars, body }: Scope): boolean {
+  const target = call.childForFieldName("object")
+  if (!target || exprOrigin(target, vars) !== "caller") return false
+  const args = ((call.childForFieldName("arguments")?.namedChildren ?? []) as Parser.SyntaxNode[])
+  return args.some((a) => !a.firstNamedChild || !hasKnownColumns(a.firstNamedChild, requestVars, body, new Set()))
+}
+
+function hasKnownColumns(node: Parser.SyntaxNode, requestVars: Set<string>, body: Parser.SyntaxNode, seen: Set<string>): boolean {
+  if (!requestDerived(node.text, requestVars)) return true
+  const known = (n: Parser.SyntaxNode | null | undefined): boolean => !!n && hasKnownColumns(n, requestVars, body, seen)
+
+  if (node.type === "array_creation_expression") {
+    return (node.namedChildren as Parser.SyntaxNode[]).every((item) => {
+      if (item.type !== "array_element_initializer") return item.type === "comment"
+      const [key, value] = item.namedChildren as Parser.SyntaxNode[]
+      if (key?.type === "variadic_unpacking") return known(key.firstNamedChild) // ...$request->all()
+      return value === undefined || !requestDerived(key.text, requestVars)
+    })
+  }
+  if (CALL_NODES.has(node.type)) return /^(only|validated|validate)$/.test(node.childForFieldName("name")?.text ?? "")
+  if (node.type === "function_call_expression" && /^\\?array_(merge|filter)$/.test(node.childForFieldName("function")?.text ?? "")) {
+    const args = (node.childForFieldName("arguments")?.namedChildren ?? []) as Parser.SyntaxNode[]
+    return args.every((a) => FUNCTION_NODE_RE.test(a.firstNamedChild?.type ?? "") || known(a.firstNamedChild))
+  }
+  if (node.type !== "variable_name") return false
+
+  // $data: every value it gets must have known columns, and there must be one
+  if (seen.has(node.text)) return true
+  seen.add(node.text)
+  let assigned = false
+  const walk = (n: Parser.SyntaxNode): boolean => {
+    if (/^(reference_|augmented_)?assignment_expression$/.test(n.type)) {
+      const left = n.childForFieldName("left")
+      if (left?.text === node.text) {
+        assigned = true
+        if (!known(n.childForFieldName("right"))) return false
+      } else if (left?.type === "subscript_expression" && left.text.startsWith(`${node.text}[`)) {
+        // $data['name'] = … names its column; $data[$request->key] does not
+        assigned = true
+        if (requestDerived(left.text.slice(node.text.length), requestVars)) return false
+      } else if (left?.type === "list_literal" && left.text.includes(node.text)) return false
+    }
+    return (n.children as Parser.SyntaxNode[]).every(walk)
+  }
+  return walk(body) && assigned
 }
 
 /** First expression of a call chain: `$post` in `$post->comments()->delete()`. */
@@ -436,7 +509,7 @@ export function reachesBeyondCaller(
 
     const vars = collectCallerVars(body, callerParams)
     if (writesAccessColumn(body, vars)) return true
-    if (hasForeignEffect(body, { vars, requestVars: collectRequestVars(m, callerParams) })) return true
+    if (hasForeignEffect(body, { vars, requestVars: collectRequestVars(m, callerParams), body })) return true
 
     const byName = new Map<string, SelfCall[]>()
     for (const call of selfCalls(body)) {
@@ -543,7 +616,7 @@ interface Binding {
   name: string
   /** Assigned expression, iterated expression, or object of the call a closure is passed to. */
   source: Parser.SyntaxNode | null
-  /** Closure parameters: the other arguments of that call (`array_map(fn ($id) => …, $ids)`). */
+  /** Closure parameters: the other arguments of that call (`array_map(fn ($id) => …, $ids)`). Array items: the keys. */
   siblings: Parser.SyntaxNode[]
   /** Parameter of a closure kept for later (`$fn = function ($id) …`): it may get anything. */
   unknown: boolean
@@ -571,11 +644,15 @@ function collectBindings(body: Parser.SyntaxNode): Binding[] {
     if (/^(reference_|augmented_)?assignment_expression$/.test(node.type)) {
       let left = node.childForFieldName("left")
       const right = node.childForFieldName("right")
-      // $data['id'] = … : the array holds the value
-      while (left?.type === "subscript_expression") left = left.namedChildren[0] as Parser.SyntaxNode | null
+      // $data['id'] = … : the array holds the value, and the key
+      const keys: Parser.SyntaxNode[] = []
+      while (left?.type === "subscript_expression") {
+        keys.push(...(left.namedChildren.slice(1) as Parser.SyntaxNode[]))
+        left = left.namedChildren[0] as Parser.SyntaxNode | null
+      }
       // `$user = false;` before the real assignment: nothing can be reached through it
       if (left && right && /^(variable_name|list_literal)$/.test(left.type) && !/^(null|false)$/i.test(right.text)) {
-        bind(left, right)
+        bind(left, right, keys)
       }
     } else if (node.type === "foreach_statement") {
       const iterated = (node.namedChildren[0] as Parser.SyntaxNode | undefined) ?? null
@@ -680,6 +757,11 @@ function functionIsPure(node: Parser.SyntaxNode, requestVars: Set<string>): bool
   const callee = node.childForFieldName("function")
   if (callee?.type !== "name" && callee?.type !== "qualified_name") return false // $fn($x)
   const fn = callee.text.replace(/^\\/, "").toLowerCase()
+  // array_filter($ids, 'cancel_order'): a callable given by name
+  if (fn === "array_filter") {
+    const callback = (node.childForFieldName("arguments")?.namedChildren ?? [])[1] as Parser.SyntaxNode | undefined
+    return !callback || FUNCTION_NODE_RE.test(callback.firstNamedChild?.type ?? "")
+  }
   // file_get_contents(config('version_url')) only reads, unless the request picks the file
   return READ_FUNCTIONS.has(fn) || (fn === "file_get_contents" && !requestDerived(callArgs(node), requestVars))
 }

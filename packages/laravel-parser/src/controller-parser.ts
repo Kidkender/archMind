@@ -5,7 +5,7 @@ import { parsePhpFile, findMethod } from "./php-source.js"
 import { extractReturnedResources } from "./resource-parser.js"
 import { classifyDispatch } from "./transaction-parser.js"
 import { isGuardClauseMethodNode } from "./guard-clause-parser.js"
-import { callerKeyColumn, callerWrite, collectCallerVars, isPureHandler, namesCallerDirectly, narrowsToCaller, reachesBeyondCaller } from "./side-effects.js"
+import { callerKeyColumn, callerWrite, collectCallerVars, isPureHandler, narrowsToCaller, reachesBeyondCaller } from "./side-effects.js"
 import type { CallerVars } from "./side-effects.js"
 
 const _parser = new Parser()
@@ -266,7 +266,7 @@ export function parseControllerMethod(
 const INHERITED_RESPONSE_RE = /(Response|Json)$|^(respond|render|view|json)/i
 
 /**
- * Writing the caller's own record, or reading through the caller held in a variable, says
+ * Writing the caller's own record, or filtering a query on the caller, says
  * nothing about the other records the handler touches: these facts only hold when there
  * are none.
  */
@@ -545,14 +545,13 @@ function gatherAuthorizeCalls(
   // team_id…) does not: other users/clients of the same company still match.
   if (node.type === "member_call_expression") {
     const col = callerKeyColumn(node, callerVars)
-    const direct = namesCallerDirectly(node)
-    if (col && (direct || narrowsToCaller(node))) {
+    if (col && narrowsToCaller(node, callerVars)) {
       results.push({
         ability:   col,
         mechanism: node.text.slice(0, 160),
         kind:      "helper",
         helper:    "query scoped to caller",
-        selfOnly:  !direct,
+        selfOnly:  true,
       })
     }
   }

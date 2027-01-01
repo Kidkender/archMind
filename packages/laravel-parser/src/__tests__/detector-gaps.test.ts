@@ -559,6 +559,7 @@ ${Object.entries(handlers).map(([k, v]) => `  public function ${k}(Request $requ
     helperFunction: `cancel_all_orders();`,
     constructor:    `new OrderPurger();`,
     callableName:   `collect([1])->map('cancel_order');`,
+    filterCallable: `array_filter([1], 'cancel_order');`,
     readsByRequest: `$o = Order::find(request('id'));`,
   }
   const READS: Record<string, string> = {
@@ -584,12 +585,24 @@ ${Object.entries(handlers).map(([k, v]) => `  public function ${k}(Request $requ
     sharedHop:       `$user->posts()->first()->company()->delete();`,
     otherAsArgument: `$o = Order::find($request->id); $user->approve($o);`,
     foreignProperty: `$o = Order::first(); $o->paid = true;`,
+    massAll:         `$user->update($request->all());`,
+    massExcept:      `$user->fill($request->except('password'));`,
+    massNested:      `$user->update($request->input('user'));`,
+    massSuperglobal: `$user->forceFill($_POST);`,
+    massVariable:    `$data = $request->all(); $data['name'] = 'x'; $user->update($data);`,
+    massMerged:      `$user->update(array_merge(['name' => 'x'], $request->all()));`,
+    massSpread:      `$user->update(['name' => 'x', ...$request->all()]);`,
+    requestKey:      `$user->update([$request->input('k') => $request->input('v')]);`,
+    requestSubscript: `$data = []; $data[$request->input('k')] = 1; $user->update($data);`,
   }
   const SELF: Record<string, string> = {
     profile:      `$user->update($request->only(['name', 'email']));`,
     property:     `$user->name = $request->input('name');`,
     ownRelation:  `$user->posts()->where('id', $request->id)->delete();`,
     ownRecord:    `$post = $user->posts()->find($request->id); $post->delete();`,
+    validated:    `$user->update($request->validated());`,
+    fromVariable: `$data = $request->only(['name']); $data['email'] = $request->email; $user->update($data);`,
+    merged:       `$user->update(array_filter(array_merge($request->only(['name']), ['seen' => 1])));`,
     password:     `$user->update(['password' => Hash::make($request->password)]);`,
     sessionReset: `Auth::logout(); $request->session()->invalidate();`,
     redirects:    `return redirect()->route('profile.show');`,
@@ -602,13 +615,27 @@ ${Object.entries(handlers).map(([k, v]) => `  public function ${k}(Request $requ
       Object.fromEntries(Object.entries(h).map(([k, v]) => [k, `$user = auth()->user(); $user->save(); ${v}`]))
     cases("BeyondController", saving(BEYOND))
     cases("SelfController", saving(SELF))
-    cases("QueryController", {
-      notEqual:   `$user = auth()->user(); Post::query()->where('user_id', '!=', $user->id)->delete();`,
-      orWhere:    `$user = auth()->user(); Post::query()->where('user_id', $user->id)->orWhere('id', $request->id)->delete();`,
-      otherWrite: `$user = auth()->user(); $n = Post::query()->where('user_id', $user->id)->count(); Invoice::find($request->id)->delete();`,
-      own:        `$user = auth()->user(); Post::query()->where('user_id', $user->id)->where('id', $request->id)->delete();`,
-    })
+    // the same filters with the caller inline and in a variable
+    cases("QueryController", Object.fromEntries(
+      [["Inline", "auth()->id()"], ["Variable", "$user->id"]].flatMap(([form, me]) =>
+        Object.entries({ ...WIDE, ...OWN }).map(([k, v]) => [k + form, `$user = auth()->user(); ${v.replaceAll("ME", me)}`])),
+    ))
   })
+  const WIDE: Record<string, string> = {
+    notEqual:    `Post::query()->where('user_id', '!=', ME)->delete();`,
+    orWhere:     `Post::query()->where('user_id', ME)->orWhere('id', $request->id)->delete();`,
+    orBoolean:   `Post::query()->where('id', 1)->where('user_id', '=', ME, 'or')->delete();`,
+    otherWrite:  `$n = Post::query()->where('user_id', ME)->count(); Invoice::find($request->id)->delete();`,
+    requestUser: `Post::query()->where('user_id', $request->input('u', ME))->delete();`,
+    fallback:    `Post::query()->where('user_id', $request->u ?? ME)->delete();`,
+    magicWhere:  `Post::query()->whereUserId($request->input('u', ME))->delete();`,
+  }
+  const OWN: Record<string, string> = {
+    own:         `Post::query()->where('user_id', ME)->where('id', $request->id)->delete();`,
+    ownOperator: `Post::query()->where('user_id', '=', ME)->delete();`,
+    ownMagic:    `Post::query()->whereUserId(ME)->delete();`,
+  }
+  const forms = (o: object) => Object.keys(o).flatMap((k) => [`${k}Inline`, `${k}Variable`])
 
   test.each(Object.keys(ACTS))("%s is not pure", (action) => {
     expect(isPure(augment("ActsController", action))).toBe(false)
@@ -622,10 +649,10 @@ ${Object.entries(handlers).map(([k, v]) => `  public function ${k}(Request $requ
   test.each(Object.keys(SELF))("%s only touches the caller", (action) => {
     expect(helpers(augment("SelfController", action)).length).toBeGreaterThan(0)
   })
-  test.each(["notEqual", "orWhere", "otherWrite"])("a filter on a caller variable does not authorize %s", (action) => {
+  test.each(forms(WIDE))("a filter on the caller does not authorize %s", (action) => {
     expect(helpers(augment("QueryController", action))).toEqual([])
   })
-  test("a filter on a caller variable authorizes the caller's rows", () => {
-    expect(helpers(augment("QueryController", "own"))).toEqual([expect.stringContaining("query scoped to caller")])
+  test.each(forms(OWN))("a filter on the caller authorizes the caller's rows: %s", (action) => {
+    expect(helpers(augment("QueryController", action))).toEqual([expect.stringContaining("query scoped to caller")])
   })
 })
