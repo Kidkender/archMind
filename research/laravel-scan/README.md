@@ -40,13 +40,16 @@ secret, and caller-scoped queries inside a called helper method.
 
 ## After closing three of the four gaps (2027-01-01, branch `fix/laravel-detector-gaps`)
 
-Same five repos and command. HIGH+CRITICAL: **63 → 52** (invoiceninja 60 → 49, koel 3, the others 0).
+Same five repos and command. HIGH+CRITICAL: **63 → 54** (invoiceninja 60 → 51, koel 3, the others 0).
 
-- The 11 findings dropped were all triaged as false positives: `system_logs` ×4, `check_subdomain`,
-  `filters/{entity}`, `self-update/check_version`, `subscriptions/steps/check`, `companies/current`,
-  `connected_account`, client `quotes/download`.
+- The 9 findings dropped were all triaged as false positives: `system_logs` ×4, `check_subdomain`,
+  `filters/{entity}`, `self-update/check_version`, `subscriptions/steps/check`, `companies/current`.
+- Only calls known to be safe drop a finding. An earlier version listed known writes instead and hid real
+  gaps in hand-written handlers (`OrderService::cancelOrder(request('id'))`, `$user->roles()->sync(…)`).
+  The price is two false positives that stay: `connected_account` and client `quotes/download` go through
+  services and jobs the detector cannot read.
 - No finding triaged as worth a look was dropped, and no new HIGH/CRITICAL finding appeared.
-- Precision on the remaining 52: **39 (75%)** worth a look, 13 (25%) false positives.
+- Precision on the remaining 54: **39 (72%)** worth a look, 15 (28%) false positives.
 - Lookups keyed by an unguessable secret are still reported (client `payments/credit_response`). A rule was
   tried and removed: telling which writes the secret covers needed guesses that could hide real gaps, to
   drop one finding.
@@ -87,13 +90,16 @@ Same five repos and command. HIGH+CRITICAL: **63 → 52** (invoiceninja 60 → 4
 
 - Any `ir:service_call` still counts as an authorization layer in `missing_authorization` (explainer
   fact extraction) — a source of false negatives, not false positives. Changing it affects every framework.
-- A handler that writes the caller's own record and also calls `create()` / `update()` on an external SDK
-  or a log record counts as writing someone else's record, and is reported. Not seen in the five apps.
+- A handler that writes the caller's own record and also calls anything not known to be safe (a service, a
+  job, an external SDK) is reported.
+- A query filtered with `auth()->id()` written inline authorizes the route even with `!=`, a later
+  `orWhere()`, or a write to another record. The same filter through a variable is checked.
+- `$user->update($request->all())` counts as self-service: mass assignment of a role column is not detected.
 - MEDIUM/LOW findings were not triaged.
 
 ## Exit bar status
 
 Set in the first version of this file: "≥ 70% real or worth a look, and no app > ~30 HIGH/CRITICAL without config".
-- Precision bar: **met** after closing three of the four gaps — 75% on the remaining 52 (0.11.0: 62% on 63).
-- Volume bar: met for 4 of 5 apps; invoiceninja has 49 (28 are one report pattern). An `archmind.json`
+- Precision bar: **met** after closing three of the four gaps — 72% on the remaining 54 (0.11.0: 62% on 63).
+- Volume bar: met for 4 of 5 apps; invoiceninja has 51 (28 are one report pattern). An `archmind.json`
   `ignoreFindings` or a per-route ignore would bring it under; not added.

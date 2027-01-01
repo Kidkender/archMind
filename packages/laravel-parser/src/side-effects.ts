@@ -5,11 +5,14 @@
  * - Caller variables: `$user = auth()->user()` / `$contact = auth()->guard('contact')->user()`.
  *   Expressions built on them identify the caller just like `auth()->user()` itself, until
  *   the variable is assigned something else.
- * - Foreign writes: a handler that also writes a record other than the caller's is not
- *   authorized by its write to the caller.
- * - Pure handlers: no write, no dispatch, no service call and no call fed with request
- *   data other than a known read-only one (`checkDomainAvailable(request()->input(…))`).
- *   Such a handler can only answer from the caller's own context, config or constants.
+ * - Self-only handlers: a write to the caller's own record authorizes the route only when
+ *   nothing else in the handler could touch another record or change the caller's access.
+ * - Pure handlers: every call is known to be read-only (`checkDomainAvailable(…)`,
+ *   `response()->json(…)`). Such a handler can only answer from the caller's own context,
+ *   config or constants.
+ *
+ * Both work from lists of what is known to be safe. An unknown call keeps the finding: a
+ * wrong "safe" hides a gap, a wrong "unsafe" only costs a look.
  */
 import type Parser from "tree-sitter"
 import { findMethod } from "./php-source.js"
@@ -22,6 +25,17 @@ const CALLER_ASSIGN_RE = new RegExp(`^(${CALLER_EXPR_RE.source})$`)
 
 // A parent shared with other users (`$user->company`), and the keys that point at one.
 const SHARED_PARENT_RE = /^(company|companies|account|team|teams|organi[sz]ation|tenant|workspace|vault|vaults|group|project|currentTeam)$/i
+// Relations and columns that decide what the caller may do: writing them on oneself is
+// privilege escalation, not self-service.
+const ACCESS_RELATION_RE = /(role|permission|abilit(y|ie)|privilege)s?$/i
+const ACCESS_KEY_RE = /(^|_)(role|permission|privilege|admin|owner|superuser)s?(_id)?$|^abilities$/i
+// The same columns, and the keys of a shared parent (`current_team_id`), as quoted names.
+const ACCESS_LITERAL_RE = /['"](\w+_)?(roles?|permissions?|privileges?|admin|owner|superuser|abilities)(_id)?['"]/i
+const SHARED_KEY_WRITE_RE =
+  /['"](\w+_)?(company|account|team|tenant|organi[sz]ation|workspace|group|project)_id['"]\s*(=>|\]\s*=(?![=>]))/
+const SHARED_WRITE_KEY_RE = /(^|_)(company|account|team|tenant|organi[sz]ation|workspace|group|project)_id$/
+// Methods that grant access whatever their argument: assignRole(), givePermissionTo(), joinTeam()…
+const ACCESS_METHOD_RE = /role|permission|abilit|privilege|admin|owner|company|account|team|tenant|organi[sz]ation|workspace/i
 const SHARED_KEY_RE = /^(company|account|team|tenant|organi[sz]ation|workspace|group|project)_id$/
 
 /**
@@ -141,7 +155,7 @@ function exprOrigin(node: Parser.SyntaxNode, vars: CallerVars): VarOrigin {
   if (!chain) return "other"
   let rest = node.text.slice(chain.matched.length).replace(/\s+/g, "")
   if (!chain.rel || /^(fresh|refresh)$/.test(chain.rel)) return chain.rel && rest === "" ? "caller" : "other"
-  if (SHARED_PARENT_RE.test(chain.rel)) return "other"
+  if (SHARED_PARENT_RE.test(chain.rel) || ACCESS_RELATION_RE.test(chain.rel)) return "other"
   // Collapse argument lists so that only the chain itself is left to check.
   for (let prev = ""; prev !== rest; ) {
     prev = rest
@@ -185,6 +199,32 @@ export function callerKeyColumn(call: Parser.SyntaxNode, vars: CallerVars): stri
   return /_id$/.test(col) && !SHARED_KEY_RE.test(col) && mentionsCaller(args, vars) ? col : null
 }
 
+/** The caller is named by an expression (`auth()->id()`), not only through a variable. */
+export function namesCallerDirectly(call: Parser.SyntaxNode): boolean {
+  return CALLER_EXPR_RE.test(call.childForFieldName("arguments")?.text ?? "")
+}
+
+/** The filter is an equality and no later step widens the query (`orWhere`, `union`…). */
+export function narrowsToCaller(call: Parser.SyntaxNode): boolean {
+  const args = ((call.childForFieldName("arguments")?.namedChildren ?? []) as Parser.SyntaxNode[])
+    .filter((a) => a.type === "argument")
+  if (args.length === 3 && !/^['"]=['"]$/.test(args[1].text)) return false
+  // Down to the start of the chain, then up to its end.
+  for (let n: Parser.SyntaxNode | null = call; n && CALL_NODES.has(n.type); n = n.childForFieldName("object")) {
+    if (WIDENING_STEP_RE.test(n.childForFieldName("name")?.text ?? "")) return false
+  }
+  let step = call
+  for (let p = call.parent; p && CALL_NODES.has(p.type); p = p.parent) {
+    const object = p.childForFieldName("object")
+    if (object?.startIndex !== step.startIndex || object.endIndex !== step.endIndex) break
+    if (WIDENING_STEP_RE.test(p.childForFieldName("name")?.text ?? "")) return false
+    step = p
+  }
+  return true
+}
+
+const WIDENING_STEP_RE = /^(or[A-Z]|union|whereNot|withoutGlobalScope)/
+
 /**
  * A write through the caller's own record or relation (`auth()->user()->update()`,
  * `$user->tokens()->delete()`) → its label. Null through a shared parent
@@ -192,51 +232,127 @@ export function callerKeyColumn(call: Parser.SyntaxNode, vars: CallerVars): stri
  */
 export function callerWrite(call: Parser.SyntaxNode, vars: CallerVars): string | null {
   const chain = callerChain(call, vars)
-  if (!chain || SHARED_PARENT_RE.test(chain.rel ?? "")) return null
+  if (!chain || SHARED_PARENT_RE.test(chain.rel ?? "") || ACCESS_RELATION_RE.test(chain.rel ?? "")) return null
   // `$user->company->update()` reaches a shared parent through a property, not a call
   const nextProp = call.text.slice(chain.matched.length).match(/^\s*\??->\s*(\w+)\b(?!\s*\()/)?.[1] ?? ""
-  if (SHARED_PARENT_RE.test(nextProp)) return null
+  if (SHARED_PARENT_RE.test(nextProp) || ACCESS_RELATION_RE.test(nextProp)) return null
   const name = call.childForFieldName("name")?.text ?? ""
   return chain.rel ? `${chain.rel}()->${name}` : name
 }
 
-// ---- Writes to records that are not the caller's --------------------------
+// ---- Effects outside the caller's own records -----------------------------
 
 const CALL_NODES = new Set(["member_call_expression", "nullsafe_member_call_expression", "scoped_call_expression"])
 
 const RECORD_WRITES = new Set([
   "save", "saveQuietly", "saveOrFail", "update", "updateQuietly", "updateOrCreate", "updateOrInsert",
-  "delete", "deleteQuietly", "forceDelete", "restore", "destroy",
+  "delete", "deleteQuietly", "forceDelete", "restore", "destroy", "fill", "forceFill", "touch",
   "create", "createQuietly", "createMany", "firstOrCreate", "insert", "insertGetId", "insertOrIgnore", "upsert",
   "increment", "decrement", "attach", "detach", "sync", "syncWithoutDetaching", "toggle",
 ])
 
 // Stores that hold no model records: clearing the caller's session or old avatar.
-const NON_RECORD_STORE_RE = /^((Cache|Session|Cookie|Storage|File|Log|Redis)::|(session|cache|cookie)\(|\$request->session\()/
+const NON_RECORD_STORE_RE = /^((Cache|Session|Cookie|Storage|File|Redis)::|(session|cache|cookie)\(|\$request->session\()/
+const OWN_SESSION_RE = /^(Auth::|auth\()/
 
-/**
- * True when the body writes a record that is not provably the caller's. Writing the
- * caller's own row authorizes that write only: invoiceninja's SMS `confirm` saves
- * `$user` but also the account shared by the whole company.
- */
-function hasForeignWrite(node: Parser.SyntaxNode, vars: CallerVars): boolean {
-  if (CALL_NODES.has(node.type) && RECORD_WRITES.has(node.childForFieldName("name")?.text ?? "") && isForeign(node, vars)) {
-    return true
+/** What is known about the local variables of one method body. */
+interface Scope { vars: CallerVars; requestVars: Set<string> }
+
+/** Every call of the chain `call` is part of, from its end down to its start. */
+function wholeChain(call: Parser.SyntaxNode): Parser.SyntaxNode[] {
+  let top = call
+  for (let p = top.parent; p && CALL_NODES.has(p.type); p = p.parent) {
+    const object = p.childForFieldName("object")
+    if (object?.startIndex !== top.startIndex || object.endIndex !== top.endIndex) break
+    top = p
   }
-  return (node.children as Parser.SyntaxNode[]).some((child) => hasForeignWrite(child, vars))
+  const calls: Parser.SyntaxNode[] = []
+  for (let n: Parser.SyntaxNode | null = top; n; n = n.childForFieldName("object")) {
+    if (CALL_NODES.has(n.type)) calls.push(n)
+  }
+  return calls
 }
 
-function isForeign(call: Parser.SyntaxNode, vars: CallerVars): boolean {
-  const target = call.childForFieldName("object")
-  if (target?.text === "$this") return false // same-class helper: its body is checked on its own
-  if (callerWrite(call, vars) !== null) return false
-  if (target?.type === "variable_name" && vars.origin(target.text, target.startIndex) === "owned") return false
-  if (NON_RECORD_STORE_RE.test(call.text) && !REQUEST_RE.test(callArgs(call))) return false
-  // X::where('user_id', auth()->id())->update(…): only the caller's rows
-  for (let step = target; step && CALL_NODES.has(step.type); step = step.childForFieldName("object")) {
-    if (callerKeyColumn(step, vars)) return false
+/** Names of the relations and properties `call` goes through before its own name. */
+function hops(call: Parser.SyntaxNode): string[] {
+  const names: string[] = []
+  for (let n = call.childForFieldName("object"); n; n = n.childForFieldName("object")) {
+    const name = n.childForFieldName("name")
+    if (name) names.push(name.text)
   }
-  return true
+  return names
+}
+
+/**
+ * True when the body does something that is not provably limited to the caller's own
+ * records. Writing the caller's row authorizes that write only: invoiceninja's SMS
+ * `confirm` saves `$user` but also the account shared by the whole company.
+ */
+function hasForeignEffect(node: Parser.SyntaxNode, scope: Scope): boolean {
+  if (CALL_NODES.has(node.type) && isForeignCall(node, scope)) return true
+  if (node.type === "function_call_expression" && !functionIsPure(node, scope.requestVars)) {
+    const own = /^(session|cache|cookie)$/.test(node.childForFieldName("function")?.text ?? "")
+    if (!own || requestDerived(callArgs(node), scope.requestVars)) return true
+  }
+  if (node.type === "object_creation_expression" && !creationIsPure(node, scope.requestVars)) return true
+  if (UNKNOWN_EFFECT_NODES.has(node.type)) return true
+  const property = writtenProperty(node)
+  if (property && !isOwnProperty(property, scope.vars)) return true
+  return (node.children as Parser.SyntaxNode[]).some((child) => hasForeignEffect(child, scope))
+}
+
+function isForeignCall(call: Parser.SyntaxNode, { vars, requestVars }: Scope): boolean {
+  const nameNode = call.childForFieldName("name")
+  if (nameNode?.type !== "name") return true // $model->$action()
+  if (isSelfCall(call)) return false         // its body is checked on its own
+  if (callIsPure(call, requestVars)) return false
+
+  const name = nameNode.text
+  const args = callArgs(call)
+  const base = chainBase(call)
+  const own = callerChain(call, vars) !== null
+    || (base.type === "variable_name" && vars.origin(base.text, base.startIndex) === "owned")
+  // X::where('user_id', auth()->id())->update(…): only the caller's rows
+  const scoped = wholeChain(call).some((step) => callerKeyColumn(step, vars) && narrowsToCaller(step))
+  if (own || scoped) {
+    if (hops(call).some((h) => SHARED_PARENT_RE.test(h) || ACCESS_RELATION_RE.test(h))) return true
+    if (RECORD_WRITES.has(name) || VALUE_READS.has(name) || QUERY_READ_RE.test(name)) return false
+    // $user->posts(), $user->markEmailAsVerified(); but not $user->assignRole(…) or $user->approve($order)
+    return ACCESS_METHOD_RE.test(name) || requestDerived(args, requestVars)
+  }
+  if (OWN_SESSION_RE.test(call.text) && /^(logout|logoutOtherDevices|logoutCurrentDevice)$/.test(name)) return false
+  return !NON_RECORD_STORE_RE.test(call.text) || requestDerived(args, requestVars)
+}
+
+/** First expression of a call chain: `$post` in `$post->comments()->delete()`. */
+function chainBase(call: Parser.SyntaxNode): Parser.SyntaxNode {
+  let base = call
+  for (let n = base.childForFieldName("object"); n; n = n.childForFieldName("object")) base = n
+  return base
+}
+
+/** `$user->name = …` on the caller or an owned record, or a property of the controller. */
+function isOwnProperty(property: Parser.SyntaxNode, vars: CallerVars): boolean {
+  if (property.type !== "member_access_expression") return false
+  const target = property.childForFieldName("object")
+  const name = property.childForFieldName("name")
+  if (!target || name?.type !== "name") return false
+  if (target.text === "$this") return true
+  if (ACCESS_KEY_RE.test(name.text) || SHARED_WRITE_KEY_RE.test(name.text)) return false
+  return exprOrigin(target, vars) !== "other"
+}
+
+/** The body names a column that decides what the caller may access (`'role' => …`). */
+function writesAccessColumn(body: Parser.SyntaxNode, vars: CallerVars): boolean {
+  if (ACCESS_LITERAL_RE.test(body.text) || SHARED_KEY_WRITE_RE.test(body.text)) return true
+  // $user->update($request->only('company_id'))
+  const walk = (node: Parser.SyntaxNode): boolean =>
+    (CALL_NODES.has(node.type)
+      && RECORD_WRITES.has(node.childForFieldName("name")?.text ?? "")
+      && callerChain(node, vars) !== null
+      && (callArgs(node).match(/['"]\w+['"]/g) ?? []).some((l) => SHARED_WRITE_KEY_RE.test(l.slice(1, -1))))
+    || (node.children as Parser.SyntaxNode[]).some(walk)
+  return walk(body)
 }
 
 interface SelfCall {
@@ -247,13 +363,20 @@ interface SelfCall {
   args: Parser.SyntaxNode[]
 }
 
+const SELF_TARGET_RE = /^(\$this|self|static|parent)$/
+
+const callTarget = (call: Parser.SyntaxNode): string =>
+  (call.childForFieldName("object") ?? call.childForFieldName("scope"))?.text ?? ""
+
+const isSelfCall = (call: Parser.SyntaxNode): boolean => SELF_TARGET_RE.test(callTarget(call))
+
 /** `$this->x()`, `self::x()`, `static::x()` and `parent::x()` calls of a body. */
 function selfCalls(body: Parser.SyntaxNode): SelfCall[] {
   const calls: SelfCall[] = []
   const walk = (node: Parser.SyntaxNode): void => {
     if (CALL_NODES.has(node.type)) {
-      const target = (node.childForFieldName("object") ?? node.childForFieldName("scope"))?.text ?? ""
-      if (/^(\$this|self|static|parent)$/.test(target)) {
+      const target = callTarget(node)
+      if (SELF_TARGET_RE.test(target)) {
         const name = node.childForFieldName("name")
         const args = (node.childForFieldName("arguments")?.namedChildren ?? []) as Parser.SyntaxNode[]
         calls.push({
@@ -293,11 +416,16 @@ function paramNames(method: Parser.SyntaxNode): string[] {
 }
 
 /**
- * True when the handler, or a same-class helper it reaches at any depth, writes a record
- * that is not provably the caller's. Methods inherited from a trait or parent class are
- * not in the file and not seen.
+ * True when the handler, or a same-class helper it reaches at any depth, may touch a
+ * record that is not provably the caller's, or change what the caller has access to.
+ * Inherited methods (trait, parent class) are not in the file: only those that
+ * `isResponseHelper` knows by name are trusted.
  */
-export function writesForeignRecord(root: Parser.SyntaxNode, method: Parser.SyntaxNode): boolean {
+export function reachesBeyondCaller(
+  root: Parser.SyntaxNode,
+  method: Parser.SyntaxNode,
+  isResponseHelper: (name: string) => boolean,
+): boolean {
   const visited = new Set<string>()
 
   const visit = (m: Parser.SyntaxNode, callerParams: string[]): boolean => {
@@ -307,46 +435,58 @@ export function writesForeignRecord(root: Parser.SyntaxNode, method: Parser.Synt
     visited.add(key)
 
     const vars = collectCallerVars(body, callerParams)
-    if (hasForeignWrite(body, vars)) return true
+    if (writesAccessColumn(body, vars)) return true
+    if (hasForeignEffect(body, { vars, requestVars: collectRequestVars(m, callerParams) })) return true
 
     const byName = new Map<string, SelfCall[]>()
     for (const call of selfCalls(body)) {
-      if (call.name && !call.inherited) byName.set(call.name, [...(byName.get(call.name) ?? []), call])
+      if (!call.name) return true
+      if (call.inherited || !findMethod(root, call.name)) {
+        if (!isResponseHelper(call.name)) return true
+        continue
+      }
+      byName.set(call.name, [...(byName.get(call.name) ?? []), call])
     }
     return [...byName].some(([name, calls]) => {
-      const helper = findMethod(root, name)
-      return !!helper && visit(helper, paramsReceiving(helper, calls, (v) => exprOrigin(v, vars) === "caller"))
+      const helper = findMethod(root, name)!
+      return visit(helper, paramsReceiving(helper, calls, (v) => exprOrigin(v, vars) === "caller"))
     })
   }
   return visit(method, [])
 }
 
-// ---- Pure handler -------------------------------------------------------
+// ---- Known-safe calls -----------------------------------------------------
 
-// Methods that change state, whoever they are called on.
-const WRITE_METHODS = new Set([
-  "save", "saveQuietly", "update", "updateQuietly", "delete", "deleteQuietly", "forceDelete", "restore",
-  "create", "createQuietly", "createMany", "insert", "insertGetId", "insertOrIgnore", "upsert",
-  "updateOrCreate", "updateOrInsert", "firstOrCreate", "destroy", "truncate",
-  "increment", "decrement", "incrementQuietly", "decrementQuietly", "touch", "push",
-  "attach", "detach", "sync", "syncWithoutDetaching", "toggle", "associate", "dissociate",
-  "put", "forever", "forget", "flush", "pull", "remember", "rememberForever", "add",
-  "dispatch", "dispatchSync", "dispatchNow", "dispatchAfterResponse", "chain", "batch",
-  "send", "sendNow", "queue", "later", "notify", "notifyNow", "broadcast", "fire",
-  "store", "storeAs", "storePublicly", "move", "copy", "write", "writeStream", "append", "prepend",
-  "execute", "handle", "run", "process", "perform", "charge", "refund", "pay", "post",
+// Calls safe by name, even with request data: predicates that answer a question
+// (checkDomainAvailable, isValid, exists…) or response builders. The prefix must
+// be a whole word: cancelOrder is not can…, checkout not check…, issueRefund not is…,
+// withdraw not with…. checkIn/checkOut and …AndSave/…OrCreate change state as well.
+const READ_PREDICATE_RE =
+  /^(?!check(In|Out)(?![a-z]))(?!\w*(And|Or)(Save|Store|Create|Update|Delete|Remove|Send|Dispatch)(?![a-z]))((check|is|has|can|exists|validate|validated|valid|contains|matches|json|view|header|with|withHeaders|noContent|response|ctrans|trans)(?![a-z])|make$|__$)/
+
+// Steps that only read, and are safe as long as no request data picks the record:
+// Order::find($request->id) may return anyone's order.
+const QUERY_READ_RE =
+  /^(?!\w*(And|Or)(Save|Store|Create|Update|Delete|Remove|Send|Dispatch)(?![a-z]))((where|find|first|with|without|orderBy|get|only|select|group|load)(?![a-z])\w*|user|id|guard|query|sole|latest|oldest|limit|take|skip|paginate|simplePaginate|value|sum|min|max|avg|fresh|refresh|toString|lookup|now|today|parse|\w+To(Array|String))$/
+
+// Steps on a value that only read or shape it.
+const VALUE_READS = new Set([
+  "get", "first", "last", "count", "isEmpty", "isNotEmpty", "pluck", "map", "filter", "unique", "values", "keys",
+  "all", "only", "except", "toArray", "toJson", "implode", "fails", "passes", "errors", "setStatusCode", "format",
 ])
 
-// Global functions that change state, whatever they are given.
-const WRITE_FUNCTIONS = new Set([
-  "dispatch", "dispatch_sync", "event", "broadcast", "cache", "session", "info", "logger",
-  "file_put_contents", "fwrite", "fputs", "unlink", "rename", "copy", "mkdir", "rmdir", "touch",
-  "mail", "exec", "shell_exec", "system", "passthru", "proc_open", "popen", "curl_exec",
-  "dispatch_now", "retry", "call_user_func", "call_user_func_array",
+// Reading request data off the request object.
+const REQUEST_READS = new Set([
+  "input", "all", "only", "except", "get", "post", "query", "has", "hasAny", "filled", "anyFilled", "isNotFilled",
+  "missing", "boolean", "integer", "float", "string", "str", "date", "enum", "array", "collect", "json", "keys",
+  "validate", "validated", "safe", "user", "route", "routeIs", "header", "hasHeader", "bearerToken", "cookie",
+  "file", "hasFile", "ip", "userAgent", "method", "isMethod", "path", "is", "url", "fullUrl", "segment",
+  "ajax", "wantsJson", "expectsJson", "getContent", "getHost", "getSchemeAndHttpHost", "server", "toArray",
+  "session", "merge",
 ])
 
-// The only global functions that may be fed with request data. Anything else —
-// a project helper such as cancel_order($request->id) — may act on it.
+// Global functions that only compute or build a response. A project helper such as
+// cancel_order($id) is not listed and may do anything.
 const READ_FUNCTIONS = new Set([
   "trim", "ltrim", "rtrim", "strtolower", "strtoupper", "ucfirst", "lcfirst", "ucwords", "strlen", "substr",
   "strpos", "stripos", "strrpos", "strcmp", "strcasecmp", "str_replace", "str_contains", "str_starts_with",
@@ -359,34 +499,30 @@ const READ_FUNCTIONS = new Set([
   "array_reverse", "array_sum", "intval", "floatval", "strval", "boolval", "is_array", "is_string", "is_numeric",
   "is_int", "is_bool", "is_null", "is_float", "json_encode", "json_decode", "base64_encode", "base64_decode",
   "urlencode", "rawurlencode", "urldecode", "http_build_query", "parse_url", "filter_var", "md5", "sha1", "hash",
-  "hash_equals", "date", "strtotime", "checkdate",
+  "hash_equals", "date", "time", "microtime", "strtotime", "checkdate", "now", "today", "bcrypt", "random_int", "rand",
   "response", "redirect", "back", "view", "abort", "abort_if", "abort_unless", "config", "route", "url",
   "ctrans", "trans", "trans_choice", "__", "collect", "optional", "data_get", "filled", "blank", "validator", "e",
+  "request", "auth", "app", "info", "logger", "nlog", "report", "class_basename", "get_class", "method_exists",
 ])
 
-// Reading request data off the request object.
-const REQUEST_READS = new Set([
-  "input", "all", "only", "except", "get", "post", "query", "has", "hasAny", "filled", "anyFilled", "isNotFilled",
-  "missing", "boolean", "integer", "float", "string", "str", "date", "enum", "array", "collect", "json", "keys",
-  "validate", "validated", "safe", "user", "route", "routeIs", "header", "hasHeader", "bearerToken", "cookie",
-  "file", "hasFile", "ip", "userAgent", "method", "isMethod", "path", "is", "url", "fullUrl", "segment",
-  "ajax", "wantsJson", "expectsJson", "getContent", "getHost", "getSchemeAndHttpHost", "server", "toArray",
+// Facades that act outside the application even through a read-looking name (Http::get).
+const ACTING_FACADE_RE = /^\\?(Http|Process|Artisan|Mail|Notification|Bus|Queue|Event|Broadcast)::/
+// Building a response touches no record, whatever the step: redirect()->route('x')->with(…).
+const RESPONSE_CHAIN_RE = /^(response|redirect|back|view)\(/
+// Steps that read a file: one chosen by the request is not safe.
+const FILE_RESPONSE_RE = /^(download|file)$/
+const LOG_RE = /^(\\?Log::|logger\(\)->)/
+
+// Value objects and responses. Any other constructor may act, or hand its input to what follows.
+const VALUE_CLASS_RE = /(^|\\)(\w*(Exception|Response|Resource|Collection)|stdClass|DateTime(Immutable)?|Carbon)$/
+
+const UNKNOWN_EFFECT_NODES = new Set([
+  "include_expression", "include_once_expression", "require_expression", "require_once_expression",
+  "shell_command_expression",
 ])
 
-// Steps on a value built from request data that only read or shape it.
-const VALUE_READS = new Set([
-  "get", "first", "last", "count", "isEmpty", "isNotEmpty", "pluck", "map", "filter", "unique", "values", "keys",
-  "all", "only", "except", "toArray", "toJson", "implode", "fails", "passes", "errors", "setStatusCode", "format",
-])
-
-// A call fed with request data may only be one of these: predicates that answer a
-// question (checkDomainAvailable, isValid, exists…) or response builders. The prefix must
-// be a whole word: cancelOrder is not can…, checkout not check…, issueRefund not is…,
-// withdraw not with…. checkIn/checkOut and …AndSave/…OrCreate change state as well.
-const READ_PREDICATE_RE =
-  /^(?!check(In|Out)(?![a-z]))(?!\w*(And|Or)(Save|Store|Create|Update|Delete|Remove|Send|Dispatch)(?![a-z]))((check|is|has|can|exists|validate|validated|valid|contains|matches|json|view|header|with|withHeaders|noContent|response|ctrans|trans)(?![a-z])|make$|__$)/
-
-const REQUEST_RE = /\$request\b|request\(\)|Request::|Input::|\$this->(input|validated|all)\(/
+const REQUEST_RE =
+  /\$request\b|\brequest\(|Request::|Input::|\bRoute::|\$_(GET|POST|REQUEST|COOKIE|FILES|SERVER)\b|\$this->(request\b|(input|validated|all|route)\()/
 
 const escapeVar = (v: string): string => v.replace(/\$/g, "\\$")
 
@@ -467,9 +603,12 @@ function collectBindings(body: Parser.SyntaxNode): Binding[] {
   return bindings
 }
 
-/** Local variables holding request data or a route parameter (any method parameter). */
-function collectRequestVars(method: Parser.SyntaxNode): Set<string> {
-  const vars = new Set<string>(paramNames(method))
+/**
+ * Local variables holding request data or a route parameter: any method parameter,
+ * except the ones in `callerParams`, known to receive the caller.
+ */
+function collectRequestVars(method: Parser.SyntaxNode, callerParams: string[] = []): Set<string> {
+  const vars = new Set<string>(paramNames(method).filter((p) => !callerParams.includes(p)))
   const body = method.childForFieldName("body")
   const bindings = body ? collectBindings(body) : []
   // Propagate until no new variable appears.
@@ -486,12 +625,13 @@ function collectRequestVars(method: Parser.SyntaxNode): Set<string> {
   return vars
 }
 
+// ---- Pure handler -------------------------------------------------------
+
 const callArgs = (node: Parser.SyntaxNode): string => node.childForFieldName("arguments")?.text ?? ""
 
 /**
- * True when the method and every same-class helper it reaches have no side effect and
- * hand request data only to known read-only calls. Anything unknown is not pure: a
- * wrong "pure" hides a finding. `isResponseHelper` accepts inherited methods by name.
+ * True when the method and every same-class helper it reaches make only known read-only
+ * calls. Anything unknown is not pure: a wrong "pure" hides a finding. `isResponseHelper` accepts inherited methods by name.
  */
 export function isPureHandler(
   root: Parser.SyntaxNode,
@@ -520,48 +660,71 @@ function callIsPure(node: Parser.SyntaxNode, requestVars: Set<string>): boolean 
   const nameNode = node.childForFieldName("name")
   if (nameNode?.type !== "name") return false // $model->$action()
   const name = nameNode.text
-  const target = (node.childForFieldName("object") ?? node.childForFieldName("scope"))?.text ?? ""
-  if (/^(\$request|request\(\))$/.test(target)) return REQUEST_READS.has(name)
-  if (WRITE_METHODS.has(name)) return false
+  const target = callTarget(node)
+  if (LOG_RE.test(node.text)) return true
+  if (ACTING_FACADE_RE.test(node.text)) return false
+  if (/^(\$request|\$this->request|request\(\))$/.test(target)) return REQUEST_READS.has(name)
+  if (RESPONSE_CHAIN_RE.test(node.text)) return !FILE_RESPONSE_RE.test(name) || !requestDerived(callArgs(node), requestVars)
   if (READ_PREDICATE_RE.test(name)) return true
-  // $order = $request->order(); $order->cancel(): the receiver carries the request data
-  if (requestDerived(target, requestVars) && !VALUE_READS.has(name)) return false
-  // $this->orders->purge(): a service held in a property
-  if (/^\$this\??->\w+$/.test(target) && !VALUE_READS.has(name)) return false
-  return !requestDerived(callArgs(node), requestVars)
+  if (requestDerived(callArgs(node), requestVars)) return false
+  // $items->map('cancel_order'): a callable given by name
+  if (/^(map|filter)$/.test(name) && /^\(\s*['"[]/.test(callArgs(node))) return false
+  if (VALUE_READS.has(name)) return true
+  // $order = $request->order(); $order->getX(): the receiver carries the request data.
+  // $this->orders->getX(): a service held in a property.
+  if (requestDerived(target, requestVars) || /^\$this\??->\w+$/.test(target)) return false
+  return QUERY_READ_RE.test(name) || SHARED_PARENT_RE.test(name)
 }
 
 function functionIsPure(node: Parser.SyntaxNode, requestVars: Set<string>): boolean {
   const callee = node.childForFieldName("function")
   if (callee?.type !== "name" && callee?.type !== "qualified_name") return false // $fn($x)
   const fn = callee.text.replace(/^\\/, "").toLowerCase()
-  if (WRITE_FUNCTIONS.has(fn)) return false
-  return READ_FUNCTIONS.has(fn) || !requestDerived(callArgs(node), requestVars)
+  // file_get_contents(config('version_url')) only reads, unless the request picks the file
+  return READ_FUNCTIONS.has(fn) || (fn === "file_get_contents" && !requestDerived(callArgs(node), requestVars))
+}
+
+function creationIsPure(node: Parser.SyntaxNode, requestVars: Set<string>): boolean {
+  const cls = (node.namedChildren as Parser.SyntaxNode[]).find((c) => c.type === "name" || c.type === "qualified_name")
+  if (!cls) return false
+  // $request->validate(['steps' => [new Steps()]]): a validation rule
+  if (!requestDerived(node.text, requestVars) && isValidationRule(node)) return true
+  if (!VALUE_CLASS_RE.test(cls.text)) return false
+  return /Exception$/.test(cls.text) || !requestDerived(node.text, requestVars)
+}
+
+function isValidationRule(node: Parser.SyntaxNode): boolean {
+  for (let p = node.parent; p && !FUNCTION_NODE_RE.test(p.type); p = p.parent) {
+    if (!CALL_NODES.has(p.type)) continue
+    const name = p.childForFieldName("name")?.text ?? ""
+    return /^validate(WithBag)?$/.test(name) || (name === "make" && callTarget(p) === "Validator")
+  }
+  return false
+}
+
+/** Property or static member changed by an assignment, `+=`, `++` or `unset()`; null for local variables. */
+function writtenProperty(node: Parser.SyntaxNode): Parser.SyntaxNode | null {
+  let left: Parser.SyntaxNode | null = null
+  if (/^(reference_|augmented_)?assignment_expression$/.test(node.type)) left = node.childForFieldName("left")
+  else if (node.type === "update_expression" || node.type === "unset_statement") {
+    left = (node.namedChildren[0] as Parser.SyntaxNode | undefined) ?? null
+  }
+  while (left?.type === "subscript_expression") left = (left.namedChildren[0] as Parser.SyntaxNode | undefined) ?? null
+  if (!left || left.type === "variable_name") return null
+  if (left.type === "list_literal" && !/->|::/.test(left.text)) return null
+  return left
 }
 
 function bodyIsPure(node: Parser.SyntaxNode, requestVars: Set<string>): boolean {
-  switch (node.type) {
-    case "member_call_expression":
-    case "nullsafe_member_call_expression":
-    case "scoped_call_expression":
-      if (!callIsPure(node, requestVars)) return false
-      break
-    case "function_call_expression":
-      if (!functionIsPure(node, requestVars)) return false
-      break
-    case "object_creation_expression":
-      // new Service($request->x) — the constructor (or what follows) may act on the input
-      if (requestDerived(node.text, requestVars)) return false
-      break
-    case "assignment_expression": {
-      // $model->field = … (property write on an object, e.g. before ->save())
-      const left = node.childForFieldName("left")
-      if (left?.type === "member_access_expression") return false
-      break
-    }
+  if (CALL_NODES.has(node.type)) {
+    // $this->helper(): isPureHandler checks its body, with every parameter as request data
+    if (!isSelfCall(node) && !callIsPure(node, requestVars)) return false
+  } else if (node.type === "function_call_expression") {
+    if (!functionIsPure(node, requestVars)) return false
+  } else if (node.type === "object_creation_expression") {
+    if (!creationIsPure(node, requestVars)) return false
+  } else if (UNKNOWN_EFFECT_NODES.has(node.type) || writtenProperty(node)) {
+    return false
   }
-  for (const child of node.children as Parser.SyntaxNode[]) {
-    if (!bodyIsPure(child, requestVars)) return false
-  }
-  return true
+  return (node.children as Parser.SyntaxNode[]).every((child) => bodyIsPure(child, requestVars))
 }

@@ -529,3 +529,103 @@ describe("gap 4: caller-scoped query inside a helper, caller held in a variable"
     expect(helpers(augment("QuoteController", "all"))).toEqual([])
   })
 })
+
+/**
+ * Adversarial review: handlers that looked harmless because a call was not on a list of
+ * known writes. Only known-safe calls may drop a finding.
+ */
+describe("only known-safe handlers lose the finding", () => {
+  const cases = (name: string, handlers: Record<string, string>) => {
+    put(`app/Http/Controllers/${name}.php`, `<?php
+namespace App\\Http\\Controllers;
+class ${name} extends Controller {
+${Object.entries(handlers).map(([k, v]) => `  public function ${k}(Request $request) { ${v} return response()->json([]); }`).join("\n")}
+}
+`)
+  }
+  const ACTS: Record<string, string> = {
+    requestHelper:  `OrderService::cancelOrder(request('id'));`,
+    requestField:   `OrderService::cancelOrder($this->request->input('id'));`,
+    superglobal:    `OrderService::cancelOrder($_POST['id']);`,
+    routeParameter: `OrderService::cancelOrder(Route::current()->parameter('id'));`,
+    artisan:        `Artisan::call('migrate:fresh');`,
+    dbStatement:    `DB::statement('DELETE FROM orders');`,
+    noArgument:     `OrderService::purgeAll();`,
+    sharedParent:   `auth()->user()->company()->purgeData();`,
+    augmented:      `$c = Company::first(); $c->credits += 10;`,
+    incremented:    `$c = Company::first(); $c->credits++;`,
+    prefixLookalike: `Account::first()->withdrawFunds();`,
+    http:           `Http::get('https://example.test/cancel');`,
+    helperFunction: `cancel_all_orders();`,
+    constructor:    `new OrderPurger();`,
+    callableName:   `collect([1])->map('cancel_order');`,
+    readsByRequest: `$o = Order::find(request('id'));`,
+  }
+  const READS: Record<string, string> = {
+    configuredFile: `$v = trim(file_get_contents(config('app.version_url')));`,
+    ruleObject:     `request()->validate(['steps' => ['required', new Steps()]]);`,
+    redirect:       `if (!auth()->user()) { return redirect()->route('login'); }`,
+    logging:        `Log::info('seen', ['ip' => $request->ip()]);`,
+  }
+  // Each one also saves the caller, which must not authorize the rest.
+  const BEYOND: Record<string, string> = {
+    push:            `$a = Account::find($request->id); $a->push();`,
+    service:         `OrderService::cancelOrder($request->id);`,
+    traitMethod:     `$this->closeAccount($request->id);`,
+    job:             `DeleteAccount::dispatch($request->id);`,
+    ownRoles:        `$user->roles()->sync($request->input('roles'));`,
+    assignRole:      `$user->assignRole($request->input('name'));`,
+    roleColumn:      `$user->update(['role' => $request->input('r')]);`,
+    roleProperty:    `$user->is_admin = true;`,
+    companyColumn:   `$user->update(['company_id' => $request->input('c')]);`,
+    companyOnly:     `$user->update($request->only(['name', 'company_id']));`,
+    companyProperty: `$user->current_team_id = $request->input('t');`,
+    companyVariable: `$data['company_id'] = $request->input('c'); $user->update($data);`,
+    sharedHop:       `$user->posts()->first()->company()->delete();`,
+    otherAsArgument: `$o = Order::find($request->id); $user->approve($o);`,
+    foreignProperty: `$o = Order::first(); $o->paid = true;`,
+  }
+  const SELF: Record<string, string> = {
+    profile:      `$user->update($request->only(['name', 'email']));`,
+    property:     `$user->name = $request->input('name');`,
+    ownRelation:  `$user->posts()->where('id', $request->id)->delete();`,
+    ownRecord:    `$post = $user->posts()->find($request->id); $post->delete();`,
+    password:     `$user->update(['password' => Hash::make($request->password)]);`,
+    sessionReset: `Auth::logout(); $request->session()->invalidate();`,
+    redirects:    `return redirect()->route('profile.show');`,
+  }
+
+  beforeAll(() => {
+    cases("ActsController", ACTS)
+    cases("ReadsController", READS)
+    const saving = (h: Record<string, string>) =>
+      Object.fromEntries(Object.entries(h).map(([k, v]) => [k, `$user = auth()->user(); $user->save(); ${v}`]))
+    cases("BeyondController", saving(BEYOND))
+    cases("SelfController", saving(SELF))
+    cases("QueryController", {
+      notEqual:   `$user = auth()->user(); Post::query()->where('user_id', '!=', $user->id)->delete();`,
+      orWhere:    `$user = auth()->user(); Post::query()->where('user_id', $user->id)->orWhere('id', $request->id)->delete();`,
+      otherWrite: `$user = auth()->user(); $n = Post::query()->where('user_id', $user->id)->count(); Invoice::find($request->id)->delete();`,
+      own:        `$user = auth()->user(); Post::query()->where('user_id', $user->id)->where('id', $request->id)->delete();`,
+    })
+  })
+
+  test.each(Object.keys(ACTS))("%s is not pure", (action) => {
+    expect(isPure(augment("ActsController", action))).toBe(false)
+  })
+  test.each(Object.keys(READS))("%s is pure", (action) => {
+    expect(isPure(augment("ReadsController", action))).toBe(true)
+  })
+  test.each(Object.keys(BEYOND))("saving the caller does not authorize %s", (action) => {
+    expect(helpers(augment("BeyondController", action))).toEqual([])
+  })
+  test.each(Object.keys(SELF))("%s only touches the caller", (action) => {
+    expect(helpers(augment("SelfController", action)).length).toBeGreaterThan(0)
+  })
+  test.each(["notEqual", "orWhere", "otherWrite"])("a filter on a caller variable does not authorize %s", (action) => {
+    expect(helpers(augment("QueryController", action))).toEqual([])
+  })
+  test("a filter on a caller variable authorizes the caller's rows", () => {
+    expect(helpers(augment("QueryController", "own"))).toEqual([expect.stringContaining("query scoped to caller")])
+  })
+})

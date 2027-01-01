@@ -3,12 +3,12 @@
 ## [Unreleased]
 
 ### Fixed — false positives on real Laravel apps
-HIGH/CRITICAL findings on the same five apps: 63 → 52. The 11 dropped were all triaged as false positives, and 39 of the remaining 52 (75%) are worth a look. Details: `research/laravel-scan/README.md`.
-- `laravel-parser`, `explainer`: a handler that writes nothing, dispatches nothing, calls no service and passes request data only to read-only checks gets a `no_side_effect` annotation, and `missing_authorization` skips it.
+HIGH/CRITICAL findings on the same five apps: 63 → 54. The 9 dropped were all triaged as false positives, and 39 of the remaining 54 (72%) are worth a look. Details: `research/laravel-scan/README.md`.
+- `laravel-parser`, `explainer`: a handler that makes only calls known to be read-only gets a `no_side_effect` annotation, and `missing_authorization` skips it.
 - `laravel-parser`: the caller is recognised through local variables (`$user = auth()->user(); $user->update(…)`), by position: a variable reassigned to another record, rebound by `foreach` or shadowed by a closure parameter no longer counts as the caller.
 
 ### Fixed — missed findings
-- `laravel-parser`: a write to the caller's own record authorizes the route only when the handler and its same-class helpers write no other record (a handler saving both `$user` and the company's shared account was treated as authorized).
+- `laravel-parser`: a write to the caller's own record authorizes the route only when everything else the handler and its same-class helpers do is known to be harmless (a handler saving both `$user` and the company's shared account was treated as authorized). Changing the caller's own roles, permissions or company never counts.
 
 ## [0.11.0] - 2026-11-24
 

@@ -5,7 +5,7 @@ import { parsePhpFile, findMethod } from "./php-source.js"
 import { extractReturnedResources } from "./resource-parser.js"
 import { classifyDispatch } from "./transaction-parser.js"
 import { isGuardClauseMethodNode } from "./guard-clause-parser.js"
-import { callerKeyColumn, callerWrite, collectCallerVars, isPureHandler, writesForeignRecord } from "./side-effects.js"
+import { callerKeyColumn, callerWrite, collectCallerVars, isPureHandler, namesCallerDirectly, narrowsToCaller, reachesBeyondCaller } from "./side-effects.js"
 import type { CallerVars } from "./side-effects.js"
 
 const _parser = new Parser()
@@ -34,6 +34,8 @@ export interface AuthorizeCall {
   modelClass?: string
   /** Helper name for kind "helper", e.g. "checkOwnablePermission". */
   helper?:     string
+  /** Holds only when the handler touches nothing but the caller's own records. */
+  selfOnly?:   boolean
 }
 
 export interface ModelParam {
@@ -264,16 +266,18 @@ export function parseControllerMethod(
 const INHERITED_RESPONSE_RE = /(Response|Json)$|^(respond|render|view|json)/i
 
 /**
- * Writing the caller's own record says nothing about the other records the handler
- * writes: that fact only holds when there are none.
+ * Writing the caller's own record, or reading through the caller held in a variable, says
+ * nothing about the other records the handler touches: these facts only hold when there
+ * are none.
  */
 function dropPartialAuthorization(
   calls: AuthorizeCall[],
   root: Parser.SyntaxNode,
   methodNode: Parser.SyntaxNode,
 ): AuthorizeCall[] {
-  if (!calls.some((c) => c.helper === CALLER_WRITE_HELPER) || !writesForeignRecord(root, methodNode)) return calls
-  return calls.filter((c) => c.helper !== CALLER_WRITE_HELPER)
+  if (!calls.some((c) => c.selfOnly)) return calls
+  const beyond = reachesBeyondCaller(root, methodNode, (name) => INHERITED_RESPONSE_RE.test(name))
+  return beyond ? calls.filter((c) => !c.selfOnly) : calls
 }
 
 // ---- FormRequest authorize() body extraction --------------------------
@@ -541,12 +545,14 @@ function gatherAuthorizeCalls(
   // team_id…) does not: other users/clients of the same company still match.
   if (node.type === "member_call_expression") {
     const col = callerKeyColumn(node, callerVars)
-    if (col) {
+    const direct = namesCallerDirectly(node)
+    if (col && (direct || narrowsToCaller(node))) {
       results.push({
         ability:   col,
         mechanism: node.text.slice(0, 160),
         kind:      "helper",
         helper:    "query scoped to caller",
+        selfOnly:  !direct,
       })
     }
   }
@@ -565,6 +571,7 @@ function gatherAuthorizeCalls(
           mechanism: node.text.slice(0, 160),
           kind:      "helper",
           helper:    CALLER_WRITE_HELPER,
+          selfOnly:  true,
         })
       }
     }
