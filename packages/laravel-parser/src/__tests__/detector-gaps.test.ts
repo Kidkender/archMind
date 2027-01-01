@@ -163,6 +163,49 @@ class PureController extends BaseController {
     Order::first()->$action();
     return response()->json([], 200);
   }
+  // Request data reaches the call through something other than a plain assignment
+  public function bulkcancel(Request $request) {
+    foreach ($request->input('ids') as $id) {
+      OrderService::cancelOrder($id);
+    }
+    return response()->json([], 200);
+  }
+  public function bulkkeys(Request $request) {
+    foreach ($request->input('orders') as $id => $row) { archive_order($id); }
+    return response()->json([], 200);
+  }
+  public function destructured(Request $request) {
+    [$id, $reason] = $request->input('pair');
+    OrderService::cancelOrder($id);
+    return response()->json([], 200);
+  }
+  public function arrayitem(Request $request) {
+    $data = [];
+    $data['id'] = $request->input('id');
+    OrderService::cancelOrder($data);
+    return response()->json([], 200);
+  }
+  public function appended(Request $request) {
+    $ref = 'order-';
+    $ref .= $request->input('id');
+    OrderService::cancelOrder($ref);
+    return response()->json([], 200);
+  }
+  public function closureparam(Request $request) {
+    collect($request->input('ids'))->map(function ($id) { return OrderService::cancelOrder($id); });
+    return response()->json([], 200);
+  }
+  public function closureargs(Request $request) {
+    array_merge(array_map(fn ($id) => OrderService::cancelOrder($id), $request->input('ids')));
+    return response()->json([], 200);
+  }
+  // Still pure: a loop over constants, a loop that only reads
+  public function readloop(Request $request) {
+    $ok = [];
+    foreach (['a', 'b'] as $key) { $ok[] = Registry::lookup($key); }
+    foreach ($request->input('ids') as $id) { $ok[] = OrderService::isOpen($id); }
+    return response()->json($ok, 200);
+  }
   // The receiver carries the request data
   public function receiver(Request $request) {
     $order = $request->order();
@@ -377,6 +420,35 @@ class PaymentController extends Controller {
     Invoice::whereIn('id', $request->input('ids'))->update(['hash_id' => $payment_hash->id]);
     return redirect()->back();
   }
+  public function orwhere(Request $request) {
+    $payment_hash = PaymentHash::where('hash', $request->input('payment_hash'))->first();
+    Payment::where('hash_id', $payment_hash->id)->orWhere('id', $request->input('id'))->delete();
+    return redirect()->back();
+  }
+  public function negated(Request $request) {
+    $payment_hash = PaymentHash::where('hash', $request->input('payment_hash'))->first();
+    Payment::where('hash_id', '!=', $payment_hash->id)->delete();
+    return redirect()->back();
+  }
+  public function mixedargs(Request $request) {
+    $payment_hash = PaymentHash::where('hash', $request->input('payment_hash'))->first();
+    Payment::create(['hash_id' => $payment_hash->id, 'client_id' => $request->input('client_id')]);
+    return redirect()->back();
+  }
+  public function fallback(Request $request) {
+    $payment_hash = PaymentHash::where('hash', $request->input('payment_hash'))->first();
+    $payment = $payment_hash->payment ?? Payment::find($request->input('id'));
+    $payment->delete();
+    return redirect()->back();
+  }
+  // Pinned to the secret's record: still covered
+  public function pinned(Request $request) {
+    $payment_hash = PaymentHash::where('hash', $request->input('payment_hash'))->first();
+    Payment::where('hash_id', $payment_hash->id)->orderBy('id')->update(['status' => 'done']);
+    $subscription = Subscription::find($this->decodePrimaryKey($payment_hash->data->subscription_id));
+    $subscription->update(['active' => true]);
+    return redirect()->back();
+  }
   public function notequal(Request $request) {
     PaymentHash::where('hash', '!=', $request->input('payment_hash'))->delete();
     return redirect()->back();
@@ -426,7 +498,7 @@ class QuoteController extends Controller {
 afterAll(() => rmSync(root, { recursive: true, force: true }))
 
 describe("gap 1: handlers with no side effect are annotated no_side_effect", () => {
-  it.each(["subdomain", "filters", "current", "steps", "predicates", "shaped"])("%s is pure", (action) => {
+  it.each(["subdomain", "filters", "current", "steps", "predicates", "shaped", "readloop"])("%s is pure", (action) => {
     expect(isPure(augment("PureController", action))).toBe(true)
   })
 
@@ -448,6 +520,13 @@ describe("gap 1: handlers with no side effect are annotated no_side_effect", () 
     ["qualified", "\\event() dispatches"],
     ["dynamicfn", "the function is chosen by the request"],
     ["dynamicmethod", "the method is dynamic"],
+    ["bulkcancel", "foreach over request ids"],
+    ["bulkkeys", "foreach keys come from the request"],
+    ["destructured", "destructured request data"],
+    ["arrayitem", "request data stored in an array"],
+    ["appended", "request data appended to a string"],
+    ["closureparam", "closure parameter of a request collection"],
+    ["closureargs", "array_map over request ids"],
     ["receiver", "the receiver comes from the request"],
     ["persist", "a custom FormRequest method"],
     ["nested", "the second helper writes"],
@@ -499,14 +578,18 @@ describe("gap 3: a lookup keyed by a secret from the request is an authz fact", 
     expect(helpers(augment("PaymentController", "credit"))).toContain("lookup by secret(hash)")
   })
 
-  it("holds when every write is reached from the record found by the secret", () => {
-    expect(helpers(augment("PaymentController", "creditfull"))).toContain("lookup by secret(hash)")
+  it.each(["creditfull", "pinned"])("%s: every write is reached from the record found by the secret", (action) => {
+    expect(helpers(augment("PaymentController", action))).toContain("lookup by secret(hash)")
   })
 
   it.each([
     ["unrelated", "deletes an invoice chosen by id"],
     ["unrelatedhelper", "a helper deletes an invoice chosen by id"],
     ["bulk", "updates invoices chosen by id"],
+    ["orwhere", "orWhere widens the query to an id from the request"],
+    ["negated", "every payment except the secret's"],
+    ["mixedargs", "the new record also takes a client id from the request"],
+    ["fallback", "may be a payment chosen by id"],
     ["notequal", "!= does not prove the secret is held"],
     ["constant", "the value does not come from the request"],
   ])("%s: no authz fact (%s)", (action) => {

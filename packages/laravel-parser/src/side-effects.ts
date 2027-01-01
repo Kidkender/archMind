@@ -413,26 +413,77 @@ function requestDerived(source: string, requestVars: Set<string>): boolean {
   return false
 }
 
+/** One place where a variable gets a value. */
+interface Binding {
+  name: string
+  /** Assigned expression, iterated expression, or object of the call a closure is passed to. */
+  source: Parser.SyntaxNode | null
+  /** Closure parameters: the other arguments of that call (`array_map(fn ($id) => …, $ids)`). */
+  siblings: Parser.SyntaxNode[]
+}
+
+/**
+ * Every binding in a body: assignments (`=`, `.=`, by reference, `$data['id'] = …`),
+ * destructuring, `foreach` keys and values, and closure parameters.
+ */
+function collectBindings(body: Parser.SyntaxNode): Binding[] {
+  const bindings: Binding[] = []
+  const bind = (node: Parser.SyntaxNode, source: Parser.SyntaxNode | null, siblings: Parser.SyntaxNode[] = []): void => {
+    if (node.type === "variable_name") {
+      bindings.push({ name: node.text, source, siblings })
+      return
+    }
+    for (const child of node.children as Parser.SyntaxNode[]) bind(child, source, siblings)
+  }
+
+  const walk = (node: Parser.SyntaxNode, source: Parser.SyntaxNode | null, siblings: Parser.SyntaxNode[]): void => {
+    if (/^(reference_|augmented_)?assignment_expression$/.test(node.type)) {
+      let left = node.childForFieldName("left")
+      const right = node.childForFieldName("right")
+      // $data['id'] = … : the array holds the value
+      while (left?.type === "subscript_expression") left = left.namedChildren[0] as Parser.SyntaxNode | null
+      // `$user = false;` before the real assignment: nothing can be reached through it
+      if (left && right && /^(variable_name|list_literal)$/.test(left.type) && !/^(null|false)$/i.test(right.text)) {
+        bind(left, right)
+      }
+    } else if (node.type === "foreach_statement") {
+      const iterated = (node.namedChildren[0] as Parser.SyntaxNode | undefined) ?? null
+      let bound = false
+      for (const child of node.children as Parser.SyntaxNode[]) {
+        if (child.type === ")") break
+        if (bound) bind(child, iterated)
+        if (child.type === "as") bound = true
+      }
+    } else if (node.type === "simple_parameter") {
+      const name = node.childForFieldName("name")
+      if (name) bind(name, source, siblings)
+    }
+    if (CALL_NODES.has(node.type) || node.type === "function_call_expression") {
+      source = node.childForFieldName("object")
+      siblings = ((node.childForFieldName("arguments")?.namedChildren ?? []) as Parser.SyntaxNode[])
+        .filter((a) => !FUNCTION_NODE_RE.test(a.firstNamedChild?.type ?? ""))
+    }
+    for (const child of node.children as Parser.SyntaxNode[]) walk(child, source, siblings)
+  }
+  walk(body, null, [])
+  return bindings
+}
+
 /** Local variables holding request data or a route parameter (any method parameter). */
 export function collectRequestVars(method: Parser.SyntaxNode): Set<string> {
   const vars = new Set<string>(paramNames(method))
   const body = method.childForFieldName("body")
-  // Propagate through assignments until no new variable appears.
-  let grew = true
-  while (grew && body) {
+  const bindings = body ? collectBindings(body) : []
+  // Propagate until no new variable appears.
+  for (let grew = true; grew; ) {
     grew = false
-    const walk = (node: Parser.SyntaxNode): void => {
-      if (node.type === "assignment_expression") {
-        const left  = node.childForFieldName("left")
-        const right = node.childForFieldName("right")
-        if (left?.type === "variable_name" && right && !vars.has(left.text) && requestDerived(right.text, vars)) {
-          vars.add(left.text)
-          grew = true
-        }
+    for (const { name, source, siblings } of bindings) {
+      if (vars.has(name)) continue
+      if ([source, ...siblings].some((n) => n !== null && requestDerived(n.text, vars))) {
+        vars.add(name)
+        grew = true
       }
-      for (const child of node.children as Parser.SyntaxNode[]) walk(child)
     }
-    walk(body)
   }
   return vars
 }
@@ -549,57 +600,101 @@ export function secretLookupColumn(node: Parser.SyntaxNode, requestVars: Set<str
 /** Variables holding a record found by its secret, or something reached from it. */
 interface SecretVars { names: Set<string>; requestVars: Set<string> }
 
-/** The expression contains the secret lookup or a variable derived from its record. */
+// Steps that widen a query beyond the constraints before them.
+const WIDENING_STEP_RE = /^(or[A-Z]|union|whereNot|withoutGlobalScope)/
+
+/**
+ * The expression is the record found by the secret, or is reached from it: a chain that
+ * starts at such a record (`$hash->payment->service()`), or a query pinned to one
+ * (`Invoice::whereIn('id', $hash->invoice_ids)`). Merely mentioning the record is not
+ * enough: `Payment::where('hash_id', $hash->id)->orWhere('id', $request->id)`.
+ */
 function fromSecret(node: Parser.SyntaxNode, secret: SecretVars): boolean {
-  if ((node.text.match(/\$\w+/g) ?? []).some((v) => secret.names.has(v))) return true
-  const hasLookup = (n: Parser.SyntaxNode): boolean =>
-    secretLookupColumn(n, secret.requestVars) !== null || (n.children as Parser.SyntaxNode[]).some(hasLookup)
-  return hasLookup(node)
+  switch (node.type) {
+    case "variable_name":
+      return secret.names.has(node.text)
+    case "parenthesized_expression":
+    case "member_access_expression":
+    case "nullsafe_member_access_expression":
+    case "subscript_expression": {
+      const inner = node.namedChildren[0] as Parser.SyntaxNode | undefined
+      return !!inner && fromSecret(inner, secret)
+    }
+    case "assignment_expression": {
+      const right = node.childForFieldName("right")
+      return !!right && fromSecret(right, secret)
+    }
+    case "conditional_expression": {
+      const branches = [node.childForFieldName("body"), node.childForFieldName("alternative")]
+      return branches.every((b) => b !== null && fromSecret(b, secret))
+    }
+    case "binary_expression": {
+      const sides = [node.childForFieldName("left"), node.childForFieldName("right")]
+      return node.childForFieldName("operator")?.text === "??" && sides.every((n) => n !== null && fromSecret(n, secret))
+    }
+    case "object_creation_expression":
+    case "function_call_expression":
+      return valueFromSecret(node, secret)
+  }
+  if (!CALL_NODES.has(node.type)) return false
+
+  // Walk the call chain down to its root, looking for a constraint on the secret's record.
+  let pinned = false
+  let root = node
+  let step: Parser.SyntaxNode | null = node
+  while (step && CALL_NODES.has(step.type)) {
+    if (WIDENING_STEP_RE.test(step.childForFieldName("name")?.text ?? "")) return false
+    if (secretLookupColumn(step, secret.requestVars) !== null || pinsToSecret(step, secret)) pinned = true
+    root = step
+    step = step.childForFieldName("object")
+  }
+  if (pinned) return true
+  // Same-class helper (`$this->hydrate($hash)`) or factory (`PaymentFactory::create($hash->…)`)
+  // — judged on the arguments of that first call, not on the rest of the chain.
+  const isHelper  = step?.text === "$this"
+  const isFactory = step === null && /^(create|make|from|build)/.test(root.childForFieldName("name")?.text ?? "")
+  if (isHelper || isFactory) {
+    const args = root.childForFieldName("arguments")
+    return !!args && valueFromSecret(args, secret)
+  }
+  return step !== null && fromSecret(step, secret)
+}
+
+/** `->where('hash_id', $hash->id)`, `->whereIn('id', $hash->ids)`, `::find($hash->payment_id)`. */
+function pinsToSecret(call: Parser.SyntaxNode, secret: SecretVars): boolean {
+  const name = call.childForFieldName("name")?.text ?? ""
+  const args = ((call.childForFieldName("arguments")?.namedChildren ?? []) as Parser.SyntaxNode[])
+    .filter((a) => a.type === "argument")
+  let value: Parser.SyntaxNode | undefined
+  if (/^(find|findOrFail|whereKey)$/.test(name)) value = args[0]
+  else if (/^(where|firstWhere|whereIn)$/.test(name)) {
+    if (args.length === 2) value = args[1]
+    else if (args.length === 3 && /^['"]=['"]$/.test(args[1].text)) value = args[2]
+  } else if (/^where[A-Z]\w*Id$/.test(name) && args.length === 1) value = args[0]
+  return value !== undefined && valueFromSecret(value, secret)
+}
+
+/** The value is computed from the secret's record and from no other request data. */
+function valueFromSecret(node: Parser.SyntaxNode, secret: SecretVars): boolean {
+  if (!(node.text.match(/\$\w+/g) ?? []).some((v) => secret.names.has(v))) return false
+  const others = new Set([...secret.requestVars].filter((v) => !secret.names.has(v)))
+  return !requestDerived(node.text, others)
 }
 
 function collectSecretVars(method: Parser.SyntaxNode, secretParams: string[]): SecretVars {
-  const requestVars = collectRequestVars(method)
-  const defs: { name: string; source: Parser.SyntaxNode | null }[] = []
-  const define = (node: Parser.SyntaxNode, source: Parser.SyntaxNode | null): void => {
-    if (node.type === "variable_name") defs.push({ name: node.text, source })
-    for (const child of node.children as Parser.SyntaxNode[]) define(child, source)
-  }
-  // `receiver`: object of the call a closure is passed to — `$invoices->each(function ($invoice) …)`
-  const walk = (node: Parser.SyntaxNode, receiver: Parser.SyntaxNode | null): void => {
-    if (node.type === "assignment_expression" || node.type === "reference_assignment_expression") {
-      const left  = node.childForFieldName("left")
-      const right = node.childForFieldName("right")
-      if (left && right && /^(variable_name|list_literal)$/.test(left.type) && !/^(null|false)$/i.test(right.text)) {
-        define(left, right)
-      }
-    } else if (node.type === "foreach_statement") {
-      const source = node.namedChildren[0] as Parser.SyntaxNode | undefined
-      let bound = false
-      for (const child of node.children as Parser.SyntaxNode[]) {
-        if (child.type === ")") break
-        if (bound) define(child, source ?? null)
-        if (child.type === "as") bound = true
-      }
-    } else if (node.type === "simple_parameter") {
-      const name = node.childForFieldName("name")
-      if (name) define(name, receiver)
-    }
-    if (CALL_NODES.has(node.type)) receiver = node.childForFieldName("object")
-    for (const child of node.children as Parser.SyntaxNode[]) walk(child, receiver)
-  }
   const body = method.childForFieldName("body")
-  if (body) walk(body, null)
+  const bindings = body ? collectBindings(body) : []
 
   // Start from every assigned variable and drop those with a source outside the secret's
   // record, until stable. `$payment = $payment->service()` keeps what $payment already was.
-  const names = new Set([...defs.map((d) => d.name), ...secretParams])
+  const names = new Set([...bindings.map((b) => b.name), ...secretParams])
   for (const p of paramNames(method)) if (!secretParams.includes(p)) names.delete(p)
-  const secret = { names, requestVars }
+  const secret = { names, requestVars: collectRequestVars(method) }
   for (let changed = true; changed; ) {
     changed = false
-    for (const d of defs) {
-      if (names.has(d.name) && !(d.source && fromSecret(d.source, secret))) {
-        names.delete(d.name)
+    for (const b of bindings) {
+      if (names.has(b.name) && !(b.source && fromSecret(b.source, secret))) {
+        names.delete(b.name)
         changed = true
       }
     }
@@ -616,7 +711,7 @@ function hasWriteOutsideSecret(node: Parser.SyntaxNode, callerVars: CallerVars, 
     // PaymentFactory::create($payment_hash->…), Job::dispatch($payment): a new record or job
     // built from it. `Invoice::whereIn('id', $ids)->update([…])` writes other records.
     const buildsNew = !target && (!RECORD_WRITES.has(name) || /^(create|insert)/.test(name))
-    if (!(target && fromSecret(target, secret)) && !(buildsNew && args && fromSecret(args, secret))) return true
+    if (!(target && fromSecret(target, secret)) && !(buildsNew && args && valueFromSecret(args, secret))) return true
   }
   return (node.children as Parser.SyntaxNode[]).some((child) => hasWriteOutsideSecret(child, callerVars, secret))
 }
