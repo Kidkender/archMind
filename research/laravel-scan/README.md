@@ -26,16 +26,28 @@ HIGH+CRITICAL findings: **951 → 63 (−93%)**. Default output (what a new user
 |---|---|---|
 | **Worth a look** (verified) | 30 | invoiceninja `POST /api/v1/reports/*` ×28 — `GenericReportRequest::authorize()` returns `true`; a non-admin without `view_reports` is not rejected, their input is blanked in `prepareForValidation()` and the report job still runs. invoiceninja `POST /quickbooks/action` — `authorize()` returns `true`, any company user can force-push/pull an invoice to QuickBooks. koel `GET /api/youtube/search/song/{song}` — no `SongPolicy::access` check (only matters for private songs in Plus). |
 | **False positive** (verified) | 12 | invoiceninja `system_logs` store/update/destroy ×4 (handlers always return 400, no write); `quickbooks/settings` and client `payment_methods` PUT/PATCH ×2 (routed methods don't exist; controllers use traits so ArchMind can't prove it); `client/subscriptions/{subscription}/purchase` ×3 (public checkout page by design). koel `itunes/song/{album}` (redirects to iTunes, no private data); koel collaboration-invite token (returned to the inviter by design). |
-| **Worth a look** (second pass, 2026-11-24) | 8 | invoiceninja: FormRequests returning `true` on company-scoped actions with no `view_*`/`edit_*` permission check (`emails/entityHistory`, `preview`, `preview/purchase_order`, `tasks/sort`), account-level SMS verification open to any user (`verify`, `verify/confirm`), and two flows under private review (`one_time_token`, `reactivate_email/{bounce_id}`). |
-| **False positive** (second pass) | 13 | invoiceninja: no-side-effect handlers (`check_subdomain`, `filters/{entity}`, `self-update/check_version`, `subscriptions/steps/check`); actions only on the caller's own user (`feedback`, `connected_account` ×2, `companies/current`, `support/messages/send`); `quickbooks/reconnect_url` (pinned to the stored realm ID); client `payments/credit_response` (unguessable payment hash); client `payment_methods` POST (contact's own client); client `quotes/download` (scoped by `client_contact_id` inside a helper method). |
+| **Worth a look** (second pass, 2026-11-24) | 9 | invoiceninja: FormRequests returning `true` on company-scoped actions with no `view_*`/`edit_*` permission check (`emails/entityHistory`, `preview`, `preview/purchase_order`, `tasks/sort`), account-level SMS verification open to any user (`verify`, `verify/confirm`), two flows under private review (`one_time_token`, `reactivate_email/{bounce_id}`), and `connected_account/gmail` (reclassified 2027-01-01: besides the caller's own user, its helper `activateGmail()` saves the email settings of the whole company). |
+| **False positive** (second pass) | 12 | invoiceninja: no-side-effect handlers (`check_subdomain`, `filters/{entity}`, `self-update/check_version`, `subscriptions/steps/check`); actions only on the caller's own user (`feedback`, `connected_account`, `companies/current`, `support/messages/send`); `quickbooks/reconnect_url` (pinned to the stored realm ID); client `payments/credit_response` (unguessable payment hash); client `payment_methods` POST (contact's own client); client `quotes/download` (scoped by `client_contact_id` inside a helper method). |
 | **Confirmed vulnerability** | 0 | Two earlier candidates (invoiceninja client/vendor `documents/download_multiple`, company-only query) were withdrawn: `DownloadMultipleDocumentsRequest::authorize()` checks every document with `contactCanAccessDocument()`. Two flows from the second pass are being reported privately to the maintainers; nothing has been confirmed at runtime. |
 
-Precision on all 63: **38 (60%)** are worth a reviewer's attention; **25 (40%)** are false positives.
+Precision on all 63: **39 (62%)** are worth a reviewer's attention; **24 (38%)** are false positives
+(published with 0.11.0 as 38 / 25, before `connected_account/gmail` was reclassified).
 None is a confirmed vulnerability — do not market this as "found N vulnerabilities".
 
-The 13 second-pass false positives point at four detector gaps (not fixed yet): handlers with no side
+The second-pass false positives point at four detector gaps (fixed since, see below): handlers with no side
 effect, actions only on `auth()->user()` or the contact's own client, lookups keyed by an unguessable
 secret, and caller-scoped queries inside a called helper method.
+
+## After closing the four gaps (2027-01-01, branch `fix/laravel-detector-gaps`)
+
+Same five repos and command. HIGH+CRITICAL: **63 → 51** (invoiceninja 60 → 48, koel 3, the others 0).
+
+- The 12 findings dropped were all triaged as false positives: `system_logs` ×4, `check_subdomain`,
+  `filters/{entity}`, `self-update/check_version`, `subscriptions/steps/check`, `companies/current`,
+  `connected_account`, client `payments/credit_response`, client `quotes/download`.
+- No finding triaged as worth a look was dropped, and no new HIGH/CRITICAL finding appeared.
+- Precision on the remaining 51: **39 (76%)** worth a look, 12 (24%) false positives.
+- These are the apps the rules were written against: precision on an unseen app is not measured.
 
 ## What was wrong, and the fix (each with a test in laravel-parser / explainer)
 
@@ -72,13 +84,13 @@ secret, and caller-scoped queries inside a called helper method.
 
 - Any `ir:service_call` still counts as an authorization layer in `missing_authorization` (explainer
   fact extraction) — a source of false negatives, not false positives. Changing it affects every framework.
+- A handler that writes the caller's own record and also calls `create()` / `update()` on an external SDK
+  or a log record counts as writing someone else's record, and is reported. Not seen in the five apps.
 - MEDIUM/LOW findings were not triaged.
 
 ## Exit bar status
 
 Set in the first version of this file: "≥ 70% real or worth a look, and no app > ~30 HIGH/CRITICAL without config".
-- Precision bar: **not met** — 60% on all 63 (71% on the first 42 read; the last 21 were mostly
-  invoiceninja app-level actions with 13 false positives). Closing the four detector gaps above is
-  the next step.
-- Volume bar: met for 4 of 5 apps; invoiceninja has 60 (28 are one report pattern). An `archmind.json`
+- Precision bar: **met** after closing the four gaps — 76% on the remaining 51 (0.11.0: 62% on 63).
+- Volume bar: met for 4 of 5 apps; invoiceninja has 48 (28 are one report pattern). An `archmind.json`
   `ignoreFindings` or a per-route ignore would bring it under; not added.

@@ -167,6 +167,18 @@ export function augmentGraph(
           confidence:  "HIGH",
         })
       }
+      // A handler that writes nothing and only answers from the caller's context,
+      // config or constants (invoiceninja's check_subdomain, filters/{entity},
+      // companies/current) cannot let one user act on another's data.
+      if (l1?.pure) {
+        newAnnotations.push({
+          type:        "no_side_effect",
+          nodes:       [ctrlNode.id],
+          description: `${ctrlNode.symbol} writes nothing and passes request data only to read-only checks`,
+          severity:    "info",
+          confidence:  "MEDIUM",
+        })
+      }
       if (l1) {
         // Backfill line number onto the business_handler node for editor CodeLens anchoring
         if (l1.methodLine) {

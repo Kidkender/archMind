@@ -1,5 +1,16 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed — false positives on real Laravel apps
+HIGH/CRITICAL findings on the same five apps: 63 → 51. The 12 dropped were all triaged as false positives, and 39 of the remaining 51 (76%) are worth a look. Details: `research/laravel-scan/README.md`.
+- `laravel-parser`, `explainer`: a handler that writes nothing, dispatches nothing, calls no service and passes request data only to read-only checks gets a `no_side_effect` annotation, and `missing_authorization` skips it.
+- `laravel-parser`: the caller is recognised through local variables (`$user = auth()->user(); $user->update(…)`), by position: a variable reassigned to another record, rebound by `foreach` or shadowed by a closure parameter no longer counts as the caller.
+- `laravel-parser`: a lookup keyed by a secret from the request (`PaymentHash::where('hash', …)`) is an authorization fact.
+
+### Fixed — missed findings
+- `laravel-parser`: a write to the caller's own record authorizes the route only when the handler and its same-class helpers write no other record (a handler saving both `$user` and the company's shared account was treated as authorized).
+
 ## [0.11.0] - 2026-11-24
 
 ### Fixed — false positives on real Laravel apps
